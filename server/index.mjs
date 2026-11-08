@@ -37,7 +37,7 @@ const staticDir = resolve("dist");
 const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, "http://localhost").pathname;
-    if (path === "/api/public" && req.method === "GET") {
+    if (path === "/api/public" && (req.method === "GET" || req.method === "HEAD")) {
       const result = { members: [], feedbackers: [], appreciators: [] };
       for (const r of list().filter((r) => r.visible)) {
         if (r.category === "members")
@@ -51,7 +51,24 @@ const server = http.createServer(async (req, res) => {
             message: r.message,
           });
       }
-      return json(res, 200, result, { "Access-Control-Allow-Origin": "*" });
+      const body = JSON.stringify(result);
+      const etag = `"${createHash("sha256").update(body).digest("base64url")}"`;
+      const headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=60, s-maxage=86400, must-revalidate",
+        ETag: etag,
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff",
+      };
+      const matches = (req.headers["if-none-match"] || "")
+        .split(",")
+        .some((tag) => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag);
+      if (matches) {
+        res.writeHead(304, headers);
+        return res.end();
+      }
+      res.writeHead(200, headers);
+      return res.end(req.method === "HEAD" ? undefined : body);
     }
     if (path.startsWith("/api/")) {
       if (!["GET", "HEAD"].includes(req.method)) {
