@@ -13,6 +13,7 @@ test("authentication, CRUD and public privacy", async () => {
       ...process.env,
       ADMIN_PASSWORD: "test-password-123",
       DATABASE_PATH: join(dir, "db.sqlite"),
+      EDITOR_CONTRIBUTIONS_TOKEN: "test-internal-contributions",
       PORT: String(port),
     },
   });
@@ -29,6 +30,25 @@ test("authentication, CRUD and public privacy", async () => {
     let r = await fetch(base + "/api/entries");
     assert.equal(r.status, 401);
     assert.equal(r.headers.get("cache-control"), "no-store");
+    const credit = {
+      repository: "AnyayayPlus/Chemistry-Note",
+      branch: "master",
+      head: "editor/" + "f".repeat(40),
+      path: "01 试点/课文.md",
+      contributor: { name: "读者甲", email: "private@example.test" },
+      merged_at: "2026-01-01",
+    };
+    const register = (authorization) =>
+      fetch(base + "/api/internal/editor-contributions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization },
+        body: JSON.stringify(credit),
+      });
+    assert.equal((await register("")).status, 403);
+    assert.equal((await register("Bearer test-internal-contributions")).status, 201);
+    const published = await fetch(base + "/api/public/editor-contributors");
+    assert.equal(published.status, 200);
+    assert.deepEqual(await published.json(), { contributors: [] });
     r = await fetch(base + "/api/login", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -56,7 +76,10 @@ test("authentication, CRUD and public privacy", async () => {
     assert.equal(r.status, 201);
     const { id } = await r.json();
     r = await fetch(base + "/api/public");
-    assert.equal(r.headers.get("cache-control"), "public, max-age=60, s-maxage=86400, must-revalidate");
+    assert.equal(
+      r.headers.get("cache-control"),
+      "public, max-age=60, s-maxage=86400, must-revalidate",
+    );
     const etag = r.headers.get("etag");
     assert.ok(etag);
     const result = await r.json();

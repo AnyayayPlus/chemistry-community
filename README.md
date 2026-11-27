@@ -35,6 +35,14 @@ node --test tests/*.test.mjs
 
 ## 容器与后续部署
 
+### 接收站内编辑署名
+
+为社区服务和编辑器 API 配置同一个随机 `EDITOR_CONTRIBUTIONS_TOKEN`。编辑器的 `EDITOR_CONTRIBUTIONS_URL` 指向本服务的 `/api/internal/editor-contributions`，使用服务间内网或 HTTPS。默认内容仓库为 `AnyayayPlus/Chemistry-Note`，目标分支为 `master`，可用 `EDITOR_REPOSITORY` 和 `EDITOR_BRANCH` 覆盖。原有社区名单继续使用原数据表。
+
+SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分钟选取到期记录，向 GitHub 核对 PR 的来源、目标分支、合并状态和文件差异。打开的 PR 通常在约三至四分钟内复查，遇到限流会顺延。公开仓库可直接查询；较大流量或私有仓库可配置对目标仓库有 Pull requests 读取权限的 `EDITOR_GITHUB_READ_TOKEN`。[GitHub Pull Requests API](https://docs.github.com/en/rest/pulls/pulls)
+
+首页读取 `GET /api/public/editor-contributors`，文章传 `?path=<仓库相对 Markdown 路径>`。响应的 `contributors` 数组只含公开记录的数字 ID、用户名和已合并投稿次数。邮箱在私有表中用于归集自填署名。接入账号后可用服务端提供的稳定账号 ID 独立归集。以往没有投稿署名的 PR 沿用已有 Git 贡献记录。
+
 `Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。生产环境必须提供 `ADMIN_PASSWORD` 并通过 HTTPS 访问，Cookie 在生产模式仅通过 HTTPS 发送；建议管理入口使用内网访问，同时保留应用认证。服务公开 API 与管理 API 共用服务，应在网关区分路由访问权限。部署前检查资源、路由、备份和恢复方案，本项目不会自动创建云资源。
 
 ## 镜像交付

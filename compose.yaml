@@ -8,6 +8,8 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3000
+      EDITOR_CONTRIBUTIONS_TOKEN: ${EDITOR_CONTRIBUTIONS_TOKEN:-}
+      EDITOR_GITHUB_READ_TOKEN: ${EDITOR_GITHUB_READ_TOKEN:-}
     volumes:
       - community-data:/data
     ports:

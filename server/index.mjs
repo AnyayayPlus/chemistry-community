@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
+import { editorContributions } from "./editor-contributions.mjs";
 
 const password = process.env.ADMIN_PASSWORD;
 if (!password || password.length < 12)
@@ -34,9 +35,31 @@ const list = () =>
   db.prepare("SELECT * FROM entries ORDER BY category, position, id").all().map(decode);
 const secretHash = createHash("sha256").update(password).digest();
 const staticDir = resolve("dist");
+const credits = editorContributions(db, {
+  repository: process.env.EDITOR_REPOSITORY,
+  branch: process.env.EDITOR_BRANCH,
+  token: process.env.EDITOR_CONTRIBUTIONS_TOKEN,
+  githubToken: process.env.EDITOR_GITHUB_READ_TOKEN,
+});
+const syncCredits = () =>
+  credits.sync().catch(() => console.error("Could not check editor contributions"));
+setInterval(syncCredits, 60_000).unref();
+void syncCredits();
 const server = http.createServer(async (req, res) => {
   try {
-    const path = new URL(req.url, "http://localhost").pathname;
+    const url = new URL(req.url, "http://localhost");
+    const path = url.pathname;
+    if (path === "/api/public/editor-contributors" && ["GET", "HEAD"].includes(req.method)) {
+      return json(
+        res,
+        200,
+        { contributors: credits.list(url.searchParams.get("path")) },
+        {
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "public, max-age=30, s-maxage=30",
+        },
+      );
+    }
     if (path === "/api/public" && (req.method === "GET" || req.method === "HEAD")) {
       const result = { members: [], feedbackers: [], appreciators: [] };
       for (const r of list().filter((r) => r.visible)) {
@@ -71,6 +94,9 @@ const server = http.createServer(async (req, res) => {
       return res.end(req.method === "HEAD" ? undefined : body);
     }
     if (path.startsWith("/api/")) {
+      const registerCredit = path === "/api/internal/editor-contributions" && req.method === "POST";
+      if (registerCredit && !credits.authorized(req.headers.authorization))
+        return json(res, 403, { error: "需要投稿服务凭据" });
       if (!["GET", "HEAD"].includes(req.method)) {
         const origin = req.headers.origin;
         if (origin && new URL(origin).host !== req.headers.host)
@@ -88,6 +114,10 @@ const server = http.createServer(async (req, res) => {
         } catch {
           return json(res, 400, { error: "JSON 格式错误" });
         }
+      }
+      if (registerCredit) {
+        const status = credits.record(input);
+        return json(res, status, { ok: status < 300 });
       }
       if (path === "/api/login" && req.method === "POST") {
         const ip = req.socket.remoteAddress;
