@@ -2,7 +2,7 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN NODE_USE_ENV_PROXY=1 pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm run build
 FROM build AS runtime-deps
