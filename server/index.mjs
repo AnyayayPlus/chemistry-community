@@ -5,12 +5,16 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
 import { editorContributions } from "./editor-contributions.mjs";
 
+import { accounts } from "./accounts.mjs";
+import { accountRoutes } from "./account-routes.mjs";
+
 const password = process.env.ADMIN_PASSWORD;
-if (!password || password.length < 12)
+if ((password && password.length < 12) || (!password && !process.env.ADMIN_OIDC_SUB))
   throw new Error("Set ADMIN_PASSWORD to at least 12 characters");
 const dbPath = process.env.DATABASE_PATH || "./data/community.sqlite";
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
+db.exec("PRAGMA busy_timeout=5000");
 db.exec(
   `CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY, category TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, email TEXT, amount_cents INTEGER, currency TEXT, date TEXT, message TEXT, avatar TEXT, title TEXT, links TEXT, visible INTEGER NOT NULL DEFAULT 1)`,
 );
@@ -33,13 +37,23 @@ const decode = (row) => ({
 });
 const list = () =>
   db.prepare("SELECT * FROM entries ORDER BY category, position, id").all().map(decode);
-const secretHash = createHash("sha256").update(password).digest();
+const secretHash = password ? createHash("sha256").update(password).digest() : null;
+const identity = accounts(db);
+if (!secretHash && !identity.providers.admin) throw new Error("Configure an administrator login");
 const staticDir = resolve("dist");
 const credits = editorContributions(db, {
   repository: process.env.EDITOR_REPOSITORY,
   branch: process.env.EDITOR_BRANCH,
   token: process.env.EDITOR_CONTRIBUTIONS_TOKEN,
+  accountsOnly: Boolean(identity.providers.reader),
   githubToken: process.env.EDITOR_GITHUB_READ_TOKEN,
+});
+const routeAccount = accountRoutes({
+  db,
+  accounts: identity,
+  credits,
+  json,
+  legacyAdmin: Boolean(secretHash),
 });
 const syncCredits = () =>
   credits.sync().catch(() => console.error("Could not check editor contributions"));
@@ -49,6 +63,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
+    if ((await routeAccount(req, res, url)) !== false) return;
     if (path === "/api/public/editor-contributors" && ["GET", "HEAD"].includes(req.method)) {
       return json(
         res,
@@ -99,7 +114,11 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { error: "需要投稿服务凭据" });
       if (!["GET", "HEAD"].includes(req.method)) {
         const origin = req.headers.origin;
-        if (origin && new URL(origin).host !== req.headers.host)
+        if (
+          origin &&
+          new URL(origin).host !== req.headers.host &&
+          origin !== identity.providers.admin?.origin
+        )
           return json(res, 403, { error: "请求来源不允许" });
       }
       let body = "";
@@ -120,6 +139,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, status, { ok: status < 300 });
       }
       if (path === "/api/login" && req.method === "POST") {
+        if (!secretHash) return json(res, 403, { error: "请使用管理员统一登录" });
         const ip = req.socket.remoteAddress;
         const previous = attempts.get(ip) || [];
         const recent = previous.filter((t) => Date.now() - t < 15 * 60 * 1000);
@@ -148,12 +168,26 @@ const server = http.createServer(async (req, res) => {
         .map((x) => x.trim())
         .find((x) => x.startsWith("session="))
         ?.slice(8);
-      if (!token || !sessions.has(token) || sessions.get(token) < Date.now()) {
+      const ssoAdmin = identity.current(req.headers, "admin");
+      if (
+        ssoAdmin &&
+        !["GET", "HEAD"].includes(req.method) &&
+        req.headers.origin !== identity.providers.admin.origin
+      )
+        return json(res, 403, { error: "请求来源不允许" });
+      if (!ssoAdmin && (!token || !sessions.has(token) || sessions.get(token) < Date.now())) {
         if (token) sessions.delete(token);
         return json(res, 401, { error: "请先登录" });
       }
       if (path === "/api/logout" && req.method === "POST") {
         sessions.delete(token);
+        if (ssoAdmin)
+          return json(
+            res,
+            200,
+            { ok: true },
+            { "Set-Cookie": identity.logout(req.headers, "admin") },
+          );
         return json(
           res,
           200,

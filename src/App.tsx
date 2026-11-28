@@ -53,10 +53,9 @@ const fresh = (category: Category, position: number): Entry => ({
   visible: true,
 });
 async function api(path: string, options: RequestInit = {}) {
-  const r = await fetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
-  });
+  const headers = new Headers(options.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const r = await fetch(path, { ...options, headers });
   const body = await r.json();
   if (!r.ok) throw new Error(body.error || "请求失败");
   return body;
@@ -66,25 +65,28 @@ export default function App() {
     [loading, setLoading] = useState(true),
     [password, setPassword] = useState(""),
     [error, setError] = useState("");
+  const [loginOptions, setLoginOptions] = useState({ sso: false, legacy: false });
   const [rows, setRows] = useState<Entry[]>([]),
     [category, setCategory] = useState<Category>("appreciators"),
     [query, setQuery] = useState(""),
     [editing, setEditing] = useState<Entry | null>(null),
     [linksText, setLinksText] = useState("");
-  const load = async () => {
-    try {
-      const data = await api("/api/entries");
-      setRows(data);
-      setAuthenticated(true);
-      setError("");
-    } catch {
-      setAuthenticated(false);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const load = () =>
+    api("/api/entries").then(
+      (data: Entry[]) => {
+        setRows(data);
+        setAuthenticated(true);
+        setError("");
+      },
+      () => setAuthenticated(false),
+    );
   useEffect(() => {
-    void load();
+    void Promise.all([
+      load(),
+      api("/api/admin/login-options")
+        .then(setLoginOptions)
+        .catch(() => setError("暂时无法读取登录配置")),
+    ]).finally(() => setLoading(false));
   }, []);
   const login = async (e: FormEvent) => {
     e.preventDefault();
@@ -154,27 +156,34 @@ export default function App() {
             <CardDescription>登录后管理化学笔记的共建与支持名单。</CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={login}>
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="password">管理员密码</FieldLabel>
-                  <Input
-                    id="password"
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                  />
-                </Field>
-                {error && (
-                  <Alert variant="destructive">
-                    <AlertDescription>{error}</AlertDescription>
-                  </Alert>
-                )}
-                <Button type="submit">登录</Button>
-              </FieldGroup>
-            </form>
+            {error && (
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+            {loginOptions.sso && (
+              <form method="post" action="/api/admin/login">
+                <Button type="submit">使用 SSER SSO 管理名单</Button>
+              </form>
+            )}
+            {loginOptions.legacy && (
+              <form onSubmit={login}>
+                <FieldGroup>
+                  <Field>
+                    <FieldLabel htmlFor="password">管理员密码</FieldLabel>
+                    <Input
+                      id="password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Button type="submit">登录</Button>
+                </FieldGroup>
+              </form>
+            )}
           </CardContent>
         </Card>
       </div>

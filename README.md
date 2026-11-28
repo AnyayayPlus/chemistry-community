@@ -1,6 +1,6 @@
 # Chemistry Note Community
 
-独立的名单管理服务：React、shadcn/ui、Vite+、Node.js 和 SQLite。支持共建者、反馈者、赞助记录管理；公开 API 不返回邮箱。
+化学笔记的社区服务。读者通过 SSER SSO 投稿，查看审核进度和公开主页。管理员在私网后台管理共建者、反馈者和赞助记录。React、shadcn/ui 和 Vite+ 提供管理界面，Node.js 与 SQLite 保存账号和贡献记录。
 
 ## 本地运行
 
@@ -31,7 +31,7 @@ pnpm run build
 node --test tests/*.test.mjs
 ```
 
-构建后启动服务，直接访问 3000 端口。`GET /api/public` 提供 `{members, feedbackers, appreciators}`，仅包含已公开数据，不含邮箱；`/api/entries` 需管理员登录。原化学笔记站点仍须另行改造才能读取该接口。
+构建后启动服务，直接访问 3000 端口。`GET /api/public` 提供 `{members, feedbackers, appreciators}`，仅包含已公开数据，不含邮箱；`/api/entries` 需管理员登录。笔记站读取公开名单和按文章查询的编辑贡献。
 
 ## 容器与后续部署
 
@@ -41,9 +41,27 @@ node --test tests/*.test.mjs
 
 SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分钟选取到期记录，向 GitHub 核对 PR 的来源、目标分支、合并状态和文件差异。打开的 PR 通常在约三至四分钟内复查，遇到限流会顺延。公开仓库可直接查询；较大流量或私有仓库可配置对目标仓库有 Pull requests 读取权限的 `EDITOR_GITHUB_READ_TOKEN`。[GitHub Pull Requests API](https://docs.github.com/en/rest/pulls/pulls)
 
-首页读取 `GET /api/public/editor-contributors`，文章传 `?path=<仓库相对 Markdown 路径>`。响应的 `contributors` 数组只含公开记录的数字 ID、用户名和已合并投稿次数。邮箱在私有表中用于归集自填署名。接入账号后可用服务端提供的稳定账号 ID 独立归集。以往没有投稿署名的 PR 沿用已有 Git 贡献记录。
+首页读取 `GET /api/public/editor-contributors`，文章传 `?path=<仓库相对 Markdown 路径>`。响应的 `contributors` 数组只含公开记录的数字 ID、署名和已合并投稿次数。账号投稿按稳定的账号 ID 归集，历史自填署名仍按原私有记录归集。以往没有投稿署名的 PR 沿用已有 Git 贡献记录。
 
-`Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。生产环境必须提供 `ADMIN_PASSWORD` 并通过 HTTPS 访问，Cookie 在生产模式仅通过 HTTPS 发送；建议管理入口使用内网访问，同时保留应用认证。服务公开 API 与管理 API 共用服务，应在网关区分路由访问权限。部署前检查资源、路由、备份和恢复方案，本项目不会自动创建云资源。
+`Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。管理入口使用私网 HTTPS，并启用指定管理员的 SSO 或迁移期间的管理密码。服务公开 API 与管理 API 共用服务，应在网关区分路由访问权限。部署前检查资源、路由、备份和恢复方案，本项目不会自动创建云资源。
+
+### SSER SSO 和社区账号
+
+读者在笔记站确认投稿时开始授权码登录。社区服务用 `openid-client` 校验 PKCE S256、state、nonce、签名、issuer 和 audience，按 `(iss, sub)` 找到站内账号。IdP 应使用稳定的 subject，并提供与当前邮箱匹配的 `email_verified` 声明。现有自填署名按原记录展示。公开昵称由读者确认。
+
+| 配置 | 读者 | 私网管理员 |
+| --- | --- | --- |
+| 浏览器入口 | `COMMUNITY_SITE_ORIGIN` | `COMMUNITY_ADMIN_ORIGIN` |
+| 应用级 issuer | `COMMUNITY_OIDC_ISSUER` | `ADMIN_OIDC_ISSUER` |
+| 客户端 ID | `COMMUNITY_OIDC_CLIENT_ID` | `ADMIN_OIDC_CLIENT_ID` |
+| 客户端密钥文件 | `COMMUNITY_OIDC_CLIENT_SECRET_FILE` | `ADMIN_OIDC_CLIENT_SECRET_FILE` |
+| 精确回调路径 | `/api/account/oidc/callback` | `/api/admin/oidc/callback` |
+
+为两个 Authentik 客户端各自注册完整 HTTPS 回调。读者应用允许已验证的新注册用户，管理员应用绑定管理组与 MFA 流程，并把唯一管理员在该应用签发的 subject 配置为 `ADMIN_OIDC_SUB`。客户端密钥从 1Password 作为 File Mount 挂载。已有管理密码可用于并行验收；后台管理员成功登录且恢复路径验证通过后，移除 `ADMIN_PASSWORD` 并重新部署。
+
+笔记站网关按路径将读者登录、回调、会话、署名、本人投稿、退出和 `/u/<公开ID>` 转给社区服务。公开署名使用 `GET /api/public/editor-contributors`；私网管理接口由内网入口提供。登录、回调、读者资料和本人投稿绕过边缘缓存。编辑器使用 `EDITOR_ACCOUNT_URL` 向私有 `POST /api/internal/editor-identity` 核实会话，使用 `EDITOR_CONTRIBUTIONS_URL` 登记稿件，两者使用同一个服务凭据。编辑器将 `EDITOR_ACCOUNT_COOKIE` 设为 `__Host-cc_reader`（HTTP 本地开发为 `cc_reader`），只转发笔记站的读者会话。
+
+部署前用 SQLite 一致性备份保留当前数据，并核对既有卷实际挂载到 `/data`。新版本追加账号表及投稿状态字段，旧格式记录可以继续读取。Compose 的默认项目名沿用旧目录名以复用已有本地卷，已有自定义项目名的实例继续使用其项目名。发布后核对匿名获取名单、当页署名，读者只能在投稿时登录，私网管理角色可编辑原有名单。
 
 ## 镜像交付
 

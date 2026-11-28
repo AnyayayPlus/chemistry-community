@@ -1,9 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
+import { accountTables, containsControl } from "./accounts.mjs";
+
 const minute = 60_000;
 const sha = (value) => createHash("sha256").update(value).digest();
-const containsControl = (value) =>
-  Array.from(value).some((character) => character < " " || character.charCodeAt(0) === 127);
 
 export function editorContributions(
   db,
@@ -13,8 +13,10 @@ export function editorContributions(
     token,
     githubToken,
     request = fetch,
+    accountsOnly = false,
   } = {},
 ) {
+  accountTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS editor_contributions (
       id INTEGER PRIMARY KEY,
@@ -37,6 +39,26 @@ export function editorContributions(
     CREATE INDEX IF NOT EXISTS editor_merged_files
       ON editor_contributions(repository, branch, merged_path) WHERE merged_at IS NOT NULL;
   `);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const columns = db
+      .prepare("PRAGMA table_info(editor_contributions)")
+      .all()
+      .map((row) => row.name);
+    if (!columns.includes("review_state"))
+      db.exec(
+        "ALTER TABLE editor_contributions ADD COLUMN review_state TEXT NOT NULL DEFAULT 'pending'",
+      );
+    if (!columns.includes("created_at"))
+      db.exec("ALTER TABLE editor_contributions ADD COLUMN created_at TEXT");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS editor_account ON editor_contributions(account_id, repository, branch)",
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
   const scope = [repository, branch];
   const authorized = (header) =>
     Boolean(token) &&
@@ -45,6 +67,12 @@ export function editorContributions(
 
   function record(input) {
     const { head, path, contributor } = input ?? {};
+    const account =
+      typeof contributor?.accountId === "string" &&
+      db
+        .prepare("SELECT id,display_name,disabled FROM community_accounts WHERE id=?")
+        .get(contributor.accountId);
+    if (accountsOnly && (!account || !account.display_name || account.disabled)) return 422;
     if (
       input?.repository !== repository ||
       input.branch !== branch ||
@@ -72,16 +100,25 @@ export function editorContributions(
       return 422;
     const values = [
       path,
-      contributor.name.trim(),
-      contributor.email.toLowerCase(),
+      account?.display_name || contributor.name.trim(),
+      account ? "" : contributor.email.toLowerCase(),
       contributor.accountId ?? null,
     ];
     const inserted = db
       .prepare(
-        "INSERT INTO editor_contributions(repository,branch,head,source_path,name,email,account_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(repository,branch,head) DO NOTHING",
+        "INSERT INTO editor_contributions(repository,branch,head,source_path,name,email,account_id,created_at) VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(repository,branch,head) DO NOTHING",
       )
       .run(...scope, head, ...values);
     if (inserted.changes) return 201;
+    if (account) {
+      return db
+        .prepare(
+          "SELECT 1 FROM editor_contributions WHERE repository=? AND branch=? AND head=? AND source_path=? AND account_id=?",
+        )
+        .get(...scope, head, path, account.id)
+        ? 200
+        : 409;
+    }
     const same = db
       .prepare(
         "SELECT 1 FROM editor_contributions WHERE repository=? AND branch=? AND head=? AND source_path=? AND name=? AND email=? AND account_id IS ?",
@@ -94,8 +131,9 @@ export function editorContributions(
     const fileFilter = path === null ? "" : "AND merged_path = ?";
     const rows = db.prepare(`
       WITH credits AS (
-        SELECT id, name, merged_at, COALESCE('account:' || account_id, 'email:' || email) AS person
-        FROM editor_contributions
+        SELECT c.id, COALESCE(a.display_name, c.name) AS name, merged_at,
+          COALESCE('account:' || account_id, 'email:' || c.email) AS person
+        FROM editor_contributions c LEFT JOIN community_accounts a ON a.id=c.account_id
         WHERE repository = ? AND branch = ? AND merged_at IS NOT NULL ${fileFilter}
       ), ranked AS (
         SELECT name,
@@ -107,6 +145,16 @@ export function editorContributions(
       SELECT id, name, contributions FROM ranked WHERE rank = 1 ORDER BY contributions DESC, id
     `);
     return rows.all(...scope, ...(path === null ? [] : [path]));
+  }
+
+  function submissions(accountId, publicOnly = false) {
+    const onlyMerged = publicOnly ? "AND merged_at IS NOT NULL" : "";
+    return db
+      .prepare(`SELECT source_path, merged_path, pr, created_at, merged_at,
+      CASE WHEN merged_at IS NOT NULL THEN 'merged' ELSE review_state END AS state
+      FROM editor_contributions WHERE repository=? AND branch=? AND account_id=? ${onlyMerged}
+      ORDER BY COALESCE(merged_at, created_at) DESC, id DESC`)
+      .all(...scope, accountId);
   }
 
   let pausedUntil = 0;
@@ -157,8 +205,11 @@ export function editorContributions(
       return;
     }
     if (!pr.merged_at) {
-      db.prepare("UPDATE editor_contributions SET pr=?,next_check=? WHERE id=? AND settled=0").run(
+      db.prepare(
+        "UPDATE editor_contributions SET pr=?,review_state=?,next_check=? WHERE id=? AND settled=0",
+      ).run(
         pr.number,
+        pr.state === "closed" ? "closed" : "open",
         now + (pr.state === "closed" ? 24 * 60 : 3) * minute,
         row.id,
       );
@@ -176,8 +227,14 @@ export function editorContributions(
       if (matched || files.length < 100) break;
     }
     db.prepare(
-      "UPDATE editor_contributions SET pr=?,merged_at=?,merged_path=?,settled=1 WHERE id=? AND settled=0",
-    ).run(pr.number, matched ? pr.merged_at : null, matched?.filename ?? null, row.id);
+      "UPDATE editor_contributions SET pr=?,merged_at=?,merged_path=?,review_state=?,settled=1 WHERE id=? AND settled=0",
+    ).run(
+      pr.number,
+      matched ? pr.merged_at : null,
+      matched?.filename ?? null,
+      matched ? "merged" : "excluded",
+      row.id,
+    );
   }
 
   let running = false;
@@ -206,5 +263,5 @@ export function editorContributions(
       running = false;
     }
   }
-  return { authorized, record, list, sync };
+  return { authorized, record, list, sync, submissions };
 }
