@@ -1,4 +1,6 @@
-import { validName } from "./accounts.mjs";
+import { sendResponse, toRequest } from "@seeridia/authority-server/node";
+import { LoginDenied, PendingReview, validName } from "./accounts.mjs";
+import { AccessUnavailable } from "./authority-access.mjs";
 import { page, privateHistory, publicProfile } from "./account-pages.mjs";
 
 function redirect(res, location, cookies = []) {
@@ -32,14 +34,14 @@ async function displayName(req) {
   return null;
 }
 
-export function accountRoutes({ db, accounts, credits, json, legacyAdmin }) {
+export function accountRoutes({ db, accounts, credits, json, ingress }) {
   return async function route(req, res, url) {
     const path = url.pathname,
       method = req.method;
     if (path === "/api/internal/editor-identity") {
       if (method !== "POST" || !credits.authorized(req.headers.authorization))
         return json(res, 403, { error: "需要投稿服务凭据" });
-      const user = accounts.current(req.headers);
+      const user = await accounts.submissionIdentity(req.headers);
       if (!user) return json(res, 401, { code: "login_required" });
       if (!user.display_name) return json(res, 428, { code: "name_required" });
       return json(res, 200, {
@@ -63,8 +65,16 @@ export function accountRoutes({ db, accounts, credits, json, legacyAdmin }) {
       if (!user) return page(res, 404, "找不到这个主页", "");
       return publicProfile(res, user, credits.submissions(user.id, true));
     }
-    if (path === "/api/admin/login-options" && method === "GET")
-      return json(res, 200, { sso: Boolean(accounts.providers.admin), legacy: legacyAdmin });
+    if (path === "/api/admin/login-options" && method === "GET") {
+      const route = ingress.privateRoute(req);
+      const sso = route?.kind === "sso";
+      return json(res, 200, {
+        sso,
+        ...(sso && accounts.adminSdk ? { sdk: true } : {}),
+        legacy: route?.kind === "recovery",
+        ...(sso && accounts.providers.admin?.enrollOnly ? { enrollOnly: true } : {}),
+      });
+    }
     const admin = path.startsWith("/api/admin/");
     const purpose = admin ? "admin" : "reader";
     const prefix = admin ? "/api/admin/" : "/api/account/";
@@ -74,7 +84,20 @@ export function accountRoutes({ db, accounts, credits, json, legacyAdmin }) {
     if (method === "POST" && req.headers.origin !== provider.origin)
       return json(res, 403, { error: "请求来源不允许" });
     const action = path.slice(prefix.length);
+    if (admin && accounts.adminSdk) {
+      if (!path.startsWith(accounts.adminSdk.basePath + "/"))
+        return json(res, 404, { error: "接口不存在" });
+      let request;
+      try {
+        request = toRequest(req, provider.origin);
+      } catch {
+        return json(res, 400, { error: "无效的登录请求" });
+      }
+      return sendResponse(res, await accounts.adminSdk.handle(request));
+    }
     if (action === "login" && method === "POST") {
+      if (url.searchParams.has("seer_popup") || url.searchParams.has("seer_cancel"))
+        return json(res, 400, { error: "登录窗口参数无效" });
       try {
         const result = await accounts.start(purpose, url.searchParams.get("returnTo"));
         return redirect(res, result.location, result.cookies);
@@ -86,7 +109,23 @@ export function accountRoutes({ db, accounts, credits, json, legacyAdmin }) {
       try {
         const result = await accounts.finish(purpose, url.searchParams, req.headers);
         return redirect(res, result.location, result.cookies);
-      } catch {
+      } catch (error) {
+        if (error instanceof PendingReview)
+          return page(
+            res,
+            403,
+            "需要核验账号归属",
+            "<p>请将核验编号交给管理员，核验后从原页重新登录。草稿保留在原浏览器。</p><p>" +
+              error.reference +
+              "</p>",
+          );
+        if (error instanceof AccessUnavailable)
+          return page(res, 503, "暂时无法核验登录", "<p>请返回原页，稍后重新发起登录。</p>");
+        if (!(error instanceof LoginDenied)) {
+          console.error(JSON.stringify({ event: "community_callback_failed", purpose }));
+          res.setHeader("Referrer-Policy", "no-referrer");
+          throw error;
+        }
         return page(
           res,
           403,
@@ -96,16 +135,20 @@ export function accountRoutes({ db, accounts, credits, json, legacyAdmin }) {
       }
     }
     if (admin) return json(res, 404, { error: "接口不存在" });
-    const user = accounts.current(req.headers);
+    if (method === "POST" && action === "logout") {
+      const result = await accounts.logout(req.headers, purpose);
+      if (result.unconfirmed) res.setHeader("X-Community-Release", "unconfirmed");
+      return redirect(res, "/", result.cookies);
+    }
+    // Finish reading the request before the online decision, including on slow uploads.
+    const name = method === "POST" && action === "profile" ? await displayName(req) : null;
+    const user = await accounts.current(req.headers);
     if (!user) return json(res, 401, { error: "投稿会话已过期" });
     if (method === "GET" && action === "session")
       return json(res, 200, { name: user.display_name });
     if (method === "GET" && action === "submissions")
       return privateHistory(res, user, credits.submissions(user.id));
-    if (method === "POST" && action === "logout")
-      return redirect(res, "/", [accounts.logout(req.headers, purpose)]);
     if (method === "POST" && action === "profile") {
-      const name = await displayName(req);
       if (!validName(name)) return json(res, 422, { error: "请输入 1 至 80 个字符的公开署名" });
       db.prepare("UPDATE community_accounts SET display_name=? WHERE id=?").run(
         name.trim(),

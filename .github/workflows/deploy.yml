@@ -28,6 +28,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
       - run: node --test tests/*.test.mjs
+      - run: pnpm exec playwright install --with-deps chromium --only-shell
+      - run: pnpm run test:admin
 
   publish:
     needs: check
@@ -54,6 +56,17 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.TCR_USERNAME }}
           password: ${{ secrets.TCR_PASSWORD }}
+      - name: Build and push private ingress
+        id: proxy
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: private-proxy
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}:proxy-sha-${{ github.sha }}
       - name: Build and push image
         id: image
         uses: docker/build-push-action@v7
@@ -84,6 +97,8 @@ jobs:
       - name: Report image
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
+          PROXY_DIGEST: ${{ steps.proxy.outputs.digest }}
         run: |
           echo "Image: ${IMAGE}:sha-${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
           echo "Digest: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Private ingress: ${IMAGE}:proxy-sha-${GITHUB_SHA} ${PROXY_DIGEST}" >> "$GITHUB_STEP_SUMMARY"

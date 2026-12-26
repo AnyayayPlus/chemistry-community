@@ -11,13 +11,13 @@ const escape = (s) =>
       })[c],
   );
 
-export function page(res, status, title, content) {
+export function page(res, status, title, content, forms = false) {
   res.writeHead(status, {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "private, no-store",
     "Content-Security-Policy":
       "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": forms ? "same-origin" : "no-referrer",
     "X-Content-Type-Options": "nosniff",
   });
   res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -68,5 +68,6 @@ export function privateHistory(res, account, entries) {
     ${items ? "<ul>" + items + "</ul>" : "<p>暂无投稿记录。</p>"}
     <form method="post" action="/api/account/profile"><label>公开署名 <input required maxlength="80" name="name" value="${escape(account.display_name || "")}"></label>
     <button>保存署名</button></form><form method="post" action="/api/account/logout"><button>退出本站</button></form>`,
+    true,
   );
 }

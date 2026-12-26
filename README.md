@@ -1,6 +1,6 @@
 # Chemistry Note Community
 
-化学笔记的社区服务。读者通过 SSER SSO 投稿，查看审核进度和公开主页。管理员在私网后台管理共建者、反馈者和赞助记录。React、shadcn/ui 和 Vite+ 提供管理界面，Node.js 与 SQLite 保存账号和贡献记录。
+化学笔记的社区服务。读者通过 SEER Authority 投稿，查看审核进度和公开主页。管理员在私网后台管理共建者、反馈者和赞助记录。React、shadcn/ui 和 Vite+ 提供管理界面，Node.js 与 SQLite 保存账号和贡献记录。
 
 ## 本地运行
 
@@ -29,6 +29,8 @@ node server/import.mjs /path/to/Chemistry-Note/data ./data/community.sqlite
 ```sh
 pnpm run build
 node --test tests/*.test.mjs
+pnpm exec playwright install chromium --only-shell
+pnpm run test:admin
 ```
 
 构建后启动服务，直接访问 3000 端口。`GET /api/public` 提供 `{members, feedbackers, appreciators}`，仅包含已公开数据，不含邮箱；`/api/entries` 需管理员登录。笔记站读取公开名单和按文章查询的编辑贡献。
@@ -45,7 +47,7 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 
 `Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。管理入口使用私网 HTTPS，并启用指定管理员的 SSO 或迁移期间的管理密码。服务公开 API 与管理 API 共用服务，应在网关区分路由访问权限。部署前检查资源、路由、备份和恢复方案，本项目不会自动创建云资源。
 
-### SSER SSO 和社区账号
+### SEER Authority 和社区账号
 
 读者在笔记站确认投稿时开始授权码登录。社区服务用 `openid-client` 校验 PKCE S256、state、nonce、签名、issuer 和 audience，按 `(iss, sub)` 找到站内账号。IdP 应使用稳定的 subject，并提供与当前邮箱匹配的 `email_verified` 声明。现有自填署名按原记录展示。公开昵称由读者确认。
 
@@ -57,7 +59,9 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 | 客户端密钥文件 | `COMMUNITY_OIDC_CLIENT_SECRET_FILE` | `ADMIN_OIDC_CLIENT_SECRET_FILE` |
 | 精确回调路径 | `/api/account/oidc/callback` | `/api/admin/oidc/callback` |
 
-为两个 Authentik 客户端各自注册完整 HTTPS 回调。读者应用允许已验证的新注册用户，管理员应用绑定管理组与 MFA 流程，并把唯一管理员在该应用签发的 subject 配置为 `ADMIN_OIDC_SUB`。客户端密钥从 1Password 作为 File Mount 挂载。已有管理密码可用于并行验收；后台管理员成功登录且恢复路径验证通过后，移除 `ADMIN_PASSWORD` 并重新部署。
+私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。登录弹窗确认后，页面重新请求管理名单。管理端与读者端分别配置客户端、服务凭据、证书和回调。管理权限还要求私网入口、指定管理组、本次 TOTP、已核验的主体和有效的社区关联，每次操作都要通过在线复核。
+
+使用 `ADMIN_OIDC_ENROLL_ONLY=true` 时，登录仅返回核验编号，不能读取或编辑名单。保留独立私网密码救援入口。详见[身份接入、核验与恢复](docs/authority.md)。
 
 笔记站网关按路径将读者登录、回调、会话、署名、本人投稿、退出和 `/u/<公开ID>` 转给社区服务。公开署名使用 `GET /api/public/editor-contributors`；私网管理接口由内网入口提供。登录、回调、读者资料和本人投稿绕过边缘缓存。编辑器使用 `EDITOR_ACCOUNT_URL` 向私有 `POST /api/internal/editor-identity` 核实会话，使用 `EDITOR_CONTRIBUTIONS_URL` 登记稿件，两者使用同一个服务凭据。编辑器将 `EDITOR_ACCOUNT_COOKIE` 设为 `__Host-cc_reader`（HTTP 本地开发为 `cc_reader`），只转发笔记站的读者会话。
 
@@ -65,4 +69,6 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 
 ## 镜像交付
 
-推送 `main` 后，GitHub Actions 检查并构建服务，将 `latest` 和 `sha-<commit>` 推送到腾讯香港个人镜像仓库。仅在 `DEPLOY_ENABLED=true` 且 `MIGRATION_FREEZE` 不是 `true` 时，通过 Dokploy Webhook 请求部署；请求成功不等于服务已启动，应检查 Dokploy 和访问入口。镜像版本回退时保留 SQLite 数据，确认数据库兼容性。
+推送 `main` 后，GitHub Actions 先检查构建、权限测试和浏览器登录流程。`MIGRATION_FREEZE=true` 会跳过发布。应用使用 `sha-<commit>` 标签，私网代理使用 `proxy-sha-<commit>` 标签。应用同时更新 `latest`。
+
+私网代理和应用必须使用同一提交。固定镜像的 Dokploy 实例要先拉取两张镜像，再同时更新两个服务的镜像引用并部署。只有 `DEPLOY_ENABLED=true` 才会调用 Webhook。Webhook 只请求重新部署当前编排，不会改写固定镜像。上线后核对镜像摘要、健康状态、共享网络、匿名访问边界和数据归属。回退使用已验证兼容的成对镜像并保留 SQLite 数据。

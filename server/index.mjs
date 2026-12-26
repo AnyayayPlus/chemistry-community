@@ -5,12 +5,17 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
 import { editorContributions } from "./editor-contributions.mjs";
 
-import { accounts } from "./accounts.mjs";
+import { activateAccounts } from "./accounts.mjs";
 import { accountRoutes } from "./account-routes.mjs";
+import { AccessUnavailable, configureProviders, readSetting } from "./authority-access.mjs";
+import { ingress } from "./ingress.mjs";
 
-const password = process.env.ADMIN_PASSWORD;
-if ((password && password.length < 12) || (!password && !process.env.ADMIN_OIDC_SUB))
+const password = readSetting(process.env, "ADMIN_PASSWORD");
+if (password && password.length < 12)
   throw new Error("Set ADMIN_PASSWORD to at least 12 characters");
+const providers = configureProviders(process.env);
+if (!password && !providers.admin) throw new Error("Configure an administrator login");
+const boundary = ingress(process.env, providers, Boolean(password));
 const dbPath = process.env.DATABASE_PATH || "./data/community.sqlite";
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
@@ -24,7 +29,7 @@ const allowed = new Set(["members", "feedbackers", "appreciators"]);
 const json = (res, status, data, extra = {}) => {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
+    "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
     ...extra,
   });
@@ -38,8 +43,14 @@ const decode = (row) => ({
 const list = () =>
   db.prepare("SELECT * FROM entries ORDER BY category, position, id").all().map(decode);
 const secretHash = password ? createHash("sha256").update(password).digest() : null;
-const identity = accounts(db);
-if (!secretHash && !identity.providers.admin) throw new Error("Configure an administrator login");
+const identity = activateAccounts(db, providers);
+const recoveryCookie = (value, maxAge) =>
+  (process.env.NODE_ENV === "production" ? "__Host-" : "") +
+  "cc_recovery=" +
+  value +
+  "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
+  maxAge +
+  (process.env.NODE_ENV === "production" ? "; Secure" : "");
 const staticDir = resolve("dist");
 const credits = editorContributions(db, {
   repository: process.env.EDITOR_REPOSITORY,
@@ -53,7 +64,7 @@ const routeAccount = accountRoutes({
   accounts: identity,
   credits,
   json,
-  legacyAdmin: Boolean(secretHash),
+  ingress: boundary,
 });
 const syncCredits = () =>
   credits.sync().catch(() => console.error("Could not check editor contributions"));
@@ -63,6 +74,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
+    if (!boundary.allowed(req, path)) return json(res, 403, { error: "入口不允许" });
     if ((await routeAccount(req, res, url)) !== false) return;
     if (path === "/api/public/editor-contributors" && ["GET", "HEAD"].includes(req.method)) {
       return json(
@@ -112,15 +124,6 @@ const server = http.createServer(async (req, res) => {
       const registerCredit = path === "/api/internal/editor-contributions" && req.method === "POST";
       if (registerCredit && !credits.authorized(req.headers.authorization))
         return json(res, 403, { error: "需要投稿服务凭据" });
-      if (!["GET", "HEAD"].includes(req.method)) {
-        const origin = req.headers.origin;
-        if (
-          origin &&
-          new URL(origin).host !== req.headers.host &&
-          origin !== identity.providers.admin?.origin
-        )
-          return json(res, 403, { error: "请求来源不允许" });
-      }
       let body = "";
       for await (const chunk of req) {
         body += chunk;
@@ -135,6 +138,8 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (registerCredit) {
+        if (!(await identity.confirmSubmission(input?.contributor)))
+          return json(res, 403, { error: "需要重新确认投稿身份" });
         const status = credits.record(input);
         return json(res, status, { ok: status < 300 });
       }
@@ -153,52 +158,53 @@ const server = http.createServer(async (req, res) => {
         }
         attempts.delete(ip);
         const token = randomBytes(32).toString("hex");
-        sessions.set(token, Date.now() + 12 * 60 * 60 * 1000);
+        sessions.set(token, Date.now() + 15 * 60 * 1000);
         return json(
           res,
           200,
           { ok: true },
           {
-            "Set-Cookie": `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
+            "Set-Cookie": recoveryCookie(token, 900),
           },
         );
       }
+      const recovery = boundary.privateRoute(req)?.kind === "recovery";
+      const prefix = recoveryCookie("", 0).split(";")[0];
       const token = (req.headers.cookie || "")
         .split(";")
         .map((x) => x.trim())
-        .find((x) => x.startsWith("session="))
-        ?.slice(8);
-      const ssoAdmin = identity.current(req.headers, "admin");
-      if (
-        ssoAdmin &&
-        !["GET", "HEAD"].includes(req.method) &&
-        req.headers.origin !== identity.providers.admin.origin
-      )
-        return json(res, 403, { error: "请求来源不允许" });
-      if (!ssoAdmin && (!token || !sessions.has(token) || sessions.get(token) < Date.now())) {
-        if (token) sessions.delete(token);
-        return json(res, 401, { error: "请先登录" });
-      }
+        .find((x) => x.startsWith(prefix))
+        ?.slice(prefix.length);
       if (path === "/api/logout" && req.method === "POST") {
-        sessions.delete(token);
-        if (ssoAdmin)
-          return json(
-            res,
-            200,
-            { ok: true },
-            { "Set-Cookie": identity.logout(req.headers, "admin") },
-          );
+        if (recovery) sessions.delete(token);
+        const result = recovery
+          ? { cookies: [recoveryCookie("", 0)] }
+          : await identity.logout(req.headers, "admin");
+        if (result.unconfirmed) res.setHeader("X-Community-Release", "unconfirmed");
         return json(
           res,
           200,
           { ok: true },
-          { "Set-Cookie": "session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" },
+          {
+            "Set-Cookie": result.cookies,
+          },
         );
       }
+      const authenticated = recovery
+        ? sessions.get(token) > Date.now()
+        : await identity.current(req.headers, "admin");
+      if (!authenticated) {
+        if (recovery) sessions.delete(token);
+        return json(res, 401, { error: "请先登录" });
+      }
+      const recordAction = () => {
+        if (!recovery) identity.markAdminAction(req.headers);
+      };
       if (path === "/api/entries" && req.method === "GET") return json(res, 200, list());
       const match = path.match(/^\/api\/entries(?:\/(\d+))?$/);
       if (match && req.method === "DELETE" && match[1]) {
         const result = db.prepare("DELETE FROM entries WHERE id=?").run(Number(match[1]));
+        if (result.changes) recordAction();
         return json(res, result.changes ? 200 : 404, { ok: !!result.changes });
       }
       if (match && ((req.method === "POST" && !match[1]) || (req.method === "PUT" && match[1]))) {
@@ -262,6 +268,7 @@ const server = http.createServer(async (req, res) => {
               "UPDATE entries SET category=?,position=?,name=?,email=?,amount_cents=?,currency=?,date=?,message=?,avatar=?,title=?,links=?,visible=? WHERE id=?",
             )
             .run(...values, Number(match[1]));
+          if (result.changes) recordAction();
           return json(res, result.changes ? 200 : 404, { ok: !!result.changes });
         }
         const result = db
@@ -269,6 +276,7 @@ const server = http.createServer(async (req, res) => {
             "INSERT INTO entries(category,position,name,email,amount_cents,currency,date,message,avatar,title,links,visible) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
           )
           .run(...values);
+        recordAction();
         return json(res, 201, { id: result.lastInsertRowid });
       }
       return json(res, 404, { error: "接口不存在" });
@@ -288,12 +296,16 @@ const server = http.createServer(async (req, res) => {
     };
     res.writeHead(200, {
       "Content-Type": mime[extname(file)] || "application/octet-stream",
+      "Cache-Control": "private, no-store",
+      "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'",
+      "Referrer-Policy": "same-origin",
       "X-Content-Type-Options": "nosniff",
     });
     res.end(readFileSync(file));
   } catch (e) {
-    console.error(e);
-    if (!res.headersSent) json(res, 500, { error: "服务器错误" });
+    if (!res.headersSent && e instanceof AccessUnavailable)
+      json(res, 503, { error: "暂时无法复核身份，请稍后重试" }, { "Retry-After": "5" });
+    else if (!res.headersSent) json(res, 500, { error: "服务器错误" });
     else res.end();
   }
 });
