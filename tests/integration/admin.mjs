@@ -20,6 +20,12 @@ function build(t) {
   const app = fileURLToPath(new URL("../../", import.meta.url));
   const root = mkdtempSync(join(tmpdir(), "cc-frontend-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  // CI has just built the production bundle from a clean checkout. Test that
+  // exact output, independent of the runner's pnpm store location.
+  if (process.env.CC_TEST_BUILT === "1") {
+    cpSync(join(app, "dist"), join(root, "dist"), { recursive: true });
+    return root;
+  }
   for (const file of [
     "src",
     "public",

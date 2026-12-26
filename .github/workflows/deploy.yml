@@ -30,6 +30,8 @@ jobs:
       - run: node --test tests/*.test.mjs
       - run: pnpm exec playwright install --with-deps chromium --only-shell
       - run: pnpm run test:admin
+        env:
+          CC_TEST_BUILT: "1"
 
   publish:
     needs: check
