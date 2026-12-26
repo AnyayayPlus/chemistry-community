@@ -123,8 +123,10 @@ async function setup(t, { enrollOnly = false } = {}) {
     return callback;
   }
 
-  async function begin({ id = attempt(), previous = "", returnTo = "/" } = {}) {
-    const start = await post("login", id ? { attempt: id, returnTo } : { returnTo }, previous);
+  async function begin({ id = attempt(), previous = "", returnTo = "/", frame = false } = {}) {
+    const start = frame
+      ? await post("frame", { attempt: id }, previous)
+      : await post("login", id ? { attempt: id, returnTo } : { returnTo }, previous);
     const callback = await authorize(start, admin);
     assert.equal(callback.pathname, base + "callback");
     assert.equal(callback.searchParams.get("iss"), issuer.issuer);
@@ -176,6 +178,40 @@ async function setup(t, { enrollOnly = false } = {}) {
     identity: issuer.identity,
   };
 }
+
+test("private frame exposes no callback data and can only collect a browser-bound review", async (t) => {
+  const { admin, reader, post, begin, send, complete, entries, db } = await setup(t, {
+    enrollOnly: true,
+  });
+  const id = attempt();
+  for (const fields of [
+    {},
+    { attempt: "bad" },
+    { attempt: id, returnTo: "/" },
+    { attempt: id, method: "github" },
+    [
+      ["attempt", id],
+      ["attempt", id],
+    ],
+  ]) {
+    assert.equal((await post("frame", fields)).status, 400);
+  }
+  assert.equal((await post("frame", { attempt: id }, "", { origin: reader })).status, 403);
+  const flow = await begin({ frame: true });
+  const { callback, cookie } = flow;
+  const response = await send(admin, callback.pathname + callback.search, {
+    headers: { cookie, "sec-fetch-dest": "iframe" },
+  });
+  silent(response, 200);
+  assert.equal(response.headers["x-frame-options"], "SAMEORIGIN");
+  assert.match(response.headers["content-security-policy"], /frame-ancestors 'self'/);
+  assert.doesNotMatch(response.text, /<script|[?&](state|code)=/);
+  assert.equal((await complete({ ...flow, cookie: "" })).status, 404);
+  json(await complete(flow), 403, { status: "review", reference: pendingId(db, "admin") });
+  expired(await complete(flow));
+  assert.equal(adminSessions(db), 0);
+  assert.equal((await entries(cookie)).status, 401);
+});
 
 test("admin SDK accepts only same-origin forms with one valid attempt", async (t) => {
   const { admin, reader, post, begin, complete, cancel } = await setup(t);

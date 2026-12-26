@@ -59,7 +59,7 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 | 客户端密钥文件 | `COMMUNITY_OIDC_CLIENT_SECRET_FILE` | `ADMIN_OIDC_CLIENT_SECRET_FILE` |
 | 精确回调路径 | `/api/account/oidc/callback` | `/api/admin/oidc/callback` |
 
-私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。登录弹窗确认后，页面重新请求管理名单。管理端与读者端分别配置客户端、服务凭据、证书和回调。管理权限还要求私网入口、指定管理组、本次 TOTP、已核验的主体和有效的社区关联，每次操作都要通过在线复核。
+私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。点击「使用 SEER 登录」后，在原卡片内完成密码、动态码和授权确认，管理页保持打开。凭据只提交给 SEER 私网表单。管理端与读者端分别配置客户端、服务凭据、证书和回调。管理权限还要求私网入口、指定管理组、本次 TOTP、已核验的主体和有效的社区关联，每次操作都要通过在线复核。
 
 使用 `ADMIN_OIDC_ENROLL_ONLY=true` 时，登录仅返回核验编号，不能读取或编辑名单。保留独立私网密码救援入口。详见[身份接入、核验与恢复](docs/authority.md)。
 

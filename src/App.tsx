@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { BrowserAuth, Phase, Snapshot } from "@seeridia/authority";
+import type { BrowserAuth, Phase } from "@seeridia/authority";
 import { AuthProvider, useAuth, useSession } from "@seeridia/authority-react";
+import { useFrameLogin } from "@/lib/use-frame-login";
+import "@seeridia/authority/brand/button.css";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -64,11 +66,6 @@ const fresh = (category: Category, position: number): Entry => ({
   links: [],
   visible: true,
 });
-const loginButton =
-  "seer-embed-button min-h-[46px] gap-2 rounded-lg bg-[#1e53b0] text-sm font-semibold text-white hover:bg-[#1b4a9d] " +
-  "before:size-[23px] before:bg-current before:mask-contain before:mask-center before:mask-no-repeat " +
-  "before:mask-[url('data:image/svg+xml,%3Csvg%20viewBox=%220%200%2032%2032%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath%20fill=%22none%22%20stroke=%22black%22%20stroke-width=%222%22%20d=%22M14%2013C3%20-1%2023%20-2%2017%2012C29%200%2033%2017%2020%2016C36%2021%2023%2032%2018%2020C19%2036%202%2029%2013%2019C-2%2024%201%207%2014%2013Z%22/%3E%3C/svg%3E')]";
-
 type LoginOptions = {
   sso: boolean;
   sdk?: boolean;
@@ -104,13 +101,13 @@ async function readEntries(signal: AbortSignal): Promise<Entry[]> {
 
 const messages: Record<Phase, string> = {
   idle: "",
-  waiting: "请在打开的 SEER 窗口中完成登录。",
+  waiting: "",
   checking: "正在确认登录状态…",
   "signed-in": "正在核验管理权限…",
   redirecting: "正在打开 SEER…",
   cancelling: "正在取消登录…",
   cancelled: "已取消登录。",
-  blocked: "未能打开登录窗口。可以在当前页继续。",
+  blocked: "暂时无法打开登录表单，请稍后重试。",
   expired: "登录已过期，请重新登录。",
   denied: "当前账号没有访问权限，请换用有权限的账号。",
   unavailable: "暂时无法连接登录服务，请稍后重试。",
@@ -119,8 +116,11 @@ const messages: Record<Phase, string> = {
   "signing-out": "正在退出…",
 };
 
-function CommunityLogin({ phase, reference }: Pick<Snapshot, "phase" | "reference">) {
+type FrameLogin = ReturnType<typeof useFrameLogin>;
+function CommunityLogin({ phase, login }: { phase: Phase; login: FrameLogin }) {
   const auth = useAuth();
+  const { attempt, result, form, frame, height, action, loaded, start, confirm, cancel } = login;
+  const reference = result?.reference;
   const code = useRef<HTMLElement>(null);
   const [feedback, setFeedback] = useState("");
   const copyReference = async () => {
@@ -136,22 +136,9 @@ function CommunityLogin({ phase, reference }: Pick<Snapshot, "phase" | "referenc
       setFeedback("请手动复制下方编号，交给管理员。");
     }
   };
-  const popup = () => auth.signIn({ mode: "popup", fallback: false });
-  const redirect = () => auth.signIn({ mode: "redirect" });
   const busy = ["checking", "cancelling", "signed-in", "redirecting", "signing-out"].includes(
     phase,
   );
-  const actions = {
-    waiting: { label: "取消登录", run: () => auth.cancel() },
-    blocked: { label: "在当前页继续", run: redirect },
-    review: { label: "复制核验编号", run: copyReference },
-    unconfirmed: { label: "重新确认登录状态", run: () => auth.getSession() },
-  };
-  const primary =
-    phase === "waiting" || phase === "blocked" || phase === "review" || phase === "unconfirmed"
-      ? actions[phase]
-      : { label: busy ? messages[phase] : "使用 SEER 登录", run: popup };
-
   return (
     <div
       className="seer-embed flex min-w-0 flex-col gap-3 text-center text-sm wrap-anywhere"
@@ -166,39 +153,61 @@ function CommunityLogin({ phase, reference }: Pick<Snapshot, "phase" | "referenc
         {phase === "review" && feedback ? feedback : messages[phase]}
       </p>
       {phase === "review" && (
-        <code
-          ref={code}
-          tabIndex={0}
-          className="min-w-0 rounded-lg bg-[#1e53b0]/7 p-2.5 text-[13px] select-all"
-        >
-          {reference}
-        </code>
+        <>
+          <code
+            ref={code}
+            tabIndex={0}
+            className="min-w-0 rounded-lg bg-[#1e53b0]/7 p-2.5 text-[13px] select-all"
+          >
+            {reference}
+          </code>
+          <Button
+            type="button"
+            className="seer-embed-button min-h-[46px] bg-[#1e53b0] text-white"
+            onClick={copyReference}
+          >
+            复制核验编号
+          </Button>
+          <Button
+            type="button"
+            variant="link"
+            className="seer-embed-link self-center text-[13px] text-muted-foreground"
+            onClick={start}
+          >
+            核验后重新登录
+          </Button>
+        </>
       )}
-      <Button
-        type="button"
-        className={
-          phase === "review"
-            ? "seer-embed-button min-h-[46px] bg-[#1e53b0] text-white"
-            : loginButton
-        }
-        disabled={busy}
-        onClick={primary.run}
-      >
-        {primary.label}
-      </Button>
-      {!busy && phase !== "waiting" && (
-        <Button
-          type="button"
-          variant="link"
-          className="seer-embed-link self-center text-[13px] text-muted-foreground"
-          onClick={phase === "blocked" || phase === "review" ? popup : redirect}
-        >
-          {phase === "review"
-            ? "核验后重新登录"
-            : phase === "blocked"
-              ? "重新打开窗口"
-              : "在当前页登录"}
+      {phase === "waiting" && attempt && (
+        <>
+          <iframe
+            ref={frame}
+            name={attempt.target}
+            title="SEER 登录"
+            sandbox="allow-scripts allow-forms allow-same-origin"
+            className="block w-full min-w-0 border-0"
+            height={height}
+            onLoad={loaded}
+          />
+          <form ref={form} method="post" action={action} target={attempt.target} hidden>
+            <input type="hidden" name="attempt" value={attempt.id} />
+          </form>
+        </>
+      )}
+      {phase === "unconfirmed" && (
+        <Button type="button" onClick={attempt ? confirm : () => auth.getSession()}>
+          重新确认登录状态
         </Button>
+      )}
+      {attempt && (
+        <Button type="button" variant="outline" onClick={() => void cancel()}>
+          取消登录
+        </Button>
+      )}
+      {!attempt && !busy && phase !== "review" && phase !== "unconfirmed" && (
+        <button type="button" className="seer-button" onClick={start}>
+          使用 SEER 登录
+        </button>
       )}
     </div>
   );
@@ -221,7 +230,7 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  if (failed || (options && !options.sso && !options.legacy))
+  if (failed || (options && (options.sso ? options.sdk !== true : !options.legacy)))
     return (
       <div className="min-h-screen grid place-content-center gap-3 text-muted-foreground">
         暂时无法读取登录配置
@@ -231,7 +240,7 @@ export default function App() {
       </div>
     );
   if (!options) return <Loading />;
-  if (options.sso === true && options.sdk === true)
+  if (options.sso === true)
     return (
       <AuthProvider basePath="/api/admin/oidc">
         <SdkAdmin loginOptions={options} />
@@ -247,18 +256,20 @@ function Loading() {
 }
 
 function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
+  const login = useFrameLogin(useAuth());
+  // Only subscribe to visibility refreshes outside a frame attempt. In particular,
+  // a session notification cannot admit an account before the ID comparison.
+  if (login.result)
+    return (
+      <LoginCard loginOptions={loginOptions}>
+        <CommunityLogin key={login.result.phase} phase={login.result.phase} login={login} />
+      </LoginCard>
+    );
+  return <SessionAdmin loginOptions={loginOptions} login={login} />;
+}
+function SessionAdmin({ loginOptions, login }: { loginOptions: LoginOptions; login: FrameLogin }) {
   const auth = useAuth();
   const session = useSession();
-  useEffect(() => {
-    // useSession refreshes idle sessions on visibility changes, but popup success stays signed-in.
-    const refresh = () => {
-      if (document.visibilityState === "visible" && auth.getSnapshot().phase === "signed-in")
-        void auth.getSession();
-    };
-    document.addEventListener("visibilitychange", refresh);
-    return () => document.removeEventListener("visibilitychange", refresh);
-  }, [auth]);
-
   const account =
     session.status === "authenticated" &&
     (session.phase === "idle" || session.phase === "signed-in")
@@ -270,11 +281,19 @@ function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
   if (!interrupted && account !== lastAccount) setLastAccount(account);
   const owner = interrupted ? lastAccount : account;
   if (owner)
-    return <Admin key={owner} loginOptions={loginOptions} auth={auth} interrupted={interrupted} />;
+    return (
+      <Admin
+        key={owner}
+        loginOptions={loginOptions}
+        auth={auth}
+        loginFrame={login}
+        interrupted={interrupted}
+      />
+    );
   if (session.status === "loading" && session.phase === "idle") return <Loading />;
   return (
     <LoginCard loginOptions={loginOptions}>
-      <CommunityLogin key={session.phase} phase={session.phase} reference={session.reference} />
+      <CommunityLogin phase={session.phase} login={login} />
     </LoginCard>
   );
 }
@@ -320,10 +339,12 @@ function LoginCard({
 function Admin({
   loginOptions,
   auth,
+  loginFrame,
   interrupted = false,
 }: {
   loginOptions: LoginOptions;
   auth?: BrowserAuth;
+  loginFrame?: FrameLogin;
   interrupted?: boolean;
 }) {
   const [loading, setLoading] = useState(true),
@@ -499,14 +520,8 @@ function Admin({
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        {auth ? (
-          <CommunityLogin phase={error ? "unavailable" : "denied"} />
-        ) : loginOptions.sso ? (
-          <form method="post" action="/api/admin/login">
-            <Button type="submit" className={loginButton + " w-full"}>
-              使用 SEER 登录
-            </Button>
-          </form>
+        {loginFrame ? (
+          <CommunityLogin phase={error ? "unavailable" : "denied"} login={loginFrame} />
         ) : (
           <form onSubmit={login}>
             <FieldGroup>

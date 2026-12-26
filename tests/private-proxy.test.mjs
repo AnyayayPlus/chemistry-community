@@ -136,7 +136,7 @@ test("private community proxy authenticates the edge and isolates password recov
   assert.equal(seen[0].headers.authorization, undefined);
   assert.equal(seen[0].headers["x-forwarded-host"], undefined);
   assert.equal((await send(recovery, "/api/login", "POST", { origin: recovery })).statusCode, 303);
-  for (const route of ["session", "login", "complete", "cancel", "logout"]) {
+  for (const route of ["session", "login", "frame", "complete", "cancel", "logout"]) {
     const path = "/api/admin/oidc/" + route;
     const method = route === "session" ? "GET" : "POST";
     assert.equal((await send(admin, path, method, { origin: admin })).statusCode, 303);

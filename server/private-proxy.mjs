@@ -12,6 +12,7 @@ const routes = new Map([
   ["/api/admin/login", ["POST"]],
   ["/api/admin/oidc/callback", ["GET"]],
   ["/api/admin/oidc/login", ["POST"]],
+  ["/api/admin/oidc/frame", ["POST"]],
   ["/api/admin/oidc/complete", ["POST"]],
   ["/api/admin/oidc/cancel", ["POST"]],
   ["/api/admin/oidc/session", ["GET"]],
@@ -77,7 +78,7 @@ export function privateProxy({ tls, admin, recovery, proof, port = 3000 }) {
       )
         return deny(res, 403);
       const headers = { host: target, "x-community-ingress": proof };
-      for (const key of ["cookie", "content-type", "accept", "origin"]) {
+      for (const key of ["cookie", "content-type", "accept", "origin", "sec-fetch-dest"]) {
         if (req.headers[key] !== undefined) headers[key] = req.headers[key];
       }
       const upstream = request(
@@ -89,6 +90,7 @@ export function privateProxy({ tls, admin, recovery, proof, port = 3000 }) {
             "content-security-policy",
             "referrer-policy",
             "x-content-type-options",
+            "x-frame-options",
             "x-community-release",
             "location",
             "retry-after",

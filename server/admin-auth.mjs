@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { activeProvider, hash, resolveLogin, transaction } from "./account-store.mjs";
 
 const basePath = "/api/admin/oidc";
+const frameUrl = "https://id-embed.seeridia.link/api/v1/frame";
 const maxAge = 4 * 3600_000;
 
 // SDK callbacks, cancellation, completion and logout may land on different workers.
@@ -211,10 +212,82 @@ export function adminAuth(
     },
   });
 
+  // Only change where the browser shows the authorization UI. Discovery,
+  // issuer verification, the callback and all token traffic stay canonical.
+  async function startFrame(request) {
+    const url = new URL(request.url);
+    const invalid = () =>
+      new Response(null, { status: 400, headers: { "cache-control": "no-store" } });
+    if (
+      request.method !== "POST" ||
+      url.search ||
+      request.headers.get("origin") !== settings.origin ||
+      request.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded" ||
+      !request.body
+    )
+      return invalid();
+
+    let body = "";
+    for await (const chunk of request.body) {
+      if (body.length + chunk.length > 40) return invalid();
+      body += Buffer.from(chunk).toString("latin1");
+    }
+    if (!/^attempt=[0-9a-f]{32}$/.test(body)) return invalid();
+    const start = await auth.handle(
+      new Request(settings.origin + basePath + "/login", {
+        method: "POST",
+        headers: {
+          ...cookieHeaders(request),
+          origin: settings.origin,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body,
+      }),
+    );
+    if (start.status !== 303) return start;
+    const location = new URL(start.headers.get("location"));
+    if (
+      location.origin + location.pathname !== issuer + "/oauth2/authorize" ||
+      location.searchParams.get("redirect_uri") !== settings.callback
+    )
+      return invalid();
+    if (
+      issuer === "https://id.seeridia.top/api/auth" &&
+      settings.origin === "https://chemistry-community.seeridia.link"
+    ) {
+      start.headers.set("location", frameUrl + location.search);
+    } else if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
+      return invalid();
+    }
+    return start;
+  }
+
   async function handle(request) {
     const route = new URL(request.url).pathname.split("/").at(-1);
     const state = { route, digest: sessionDigest(cookieHeaders(request), "admin") };
-    let response = await context.run(state, () => auth.handle(request));
+    let response = await context.run(state, () =>
+      new URL(request.url).pathname === basePath + "/frame"
+        ? startFrame(request)
+        : auth.handle(request),
+    );
+    // The load event wakes the parent. Only a browser-bound SDK /complete
+    // followed by /session can deliver a review result or establish a session.
+    if (
+      route === "callback" &&
+      request.headers.get("sec-fetch-dest") === "iframe" &&
+      response.status === 200
+    ) {
+      const headers = new Headers(response.headers);
+      headers.set(
+        "content-security-policy",
+        "default-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+      );
+      headers.set("x-frame-options", "SAMEORIGIN");
+      response = new Response(
+        '<!doctype html><meta charset="utf-8"><title>SEER</title>正在确认登录结果…',
+        { headers },
+      );
+    }
     if (
       route === "cancel" &&
       response.status === 409 &&

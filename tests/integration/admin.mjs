@@ -140,6 +140,21 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
       : route.abort(),
   );
   const page = await context.newPage();
+  let extraPages = 0;
+  context.on("page", () => extraPages++);
+  const navigations = [];
+  const visits = [];
+  const visit = (origin) => {
+    visits.push(origin + "/");
+    return page.goto(origin);
+  };
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) navigations.push(frame.url());
+  });
+  const inPlace = () => {
+    assert.equal(extraPages, 0);
+    assert.deepEqual(navigations, visits);
+  };
   const responses = [];
   context.on("response", (response) => {
     const path = new URL(response.url()).pathname;
@@ -149,44 +164,52 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   const button = (name) => page.getByRole("button", { name, exact: true });
   const sso = button("使用 SEER 登录");
   const phase = (name) => page.locator(`[data-phase="${name}"]`).waitFor();
-  const inPopup = async (trigger = sso) => {
-    const [popup] = await Promise.all([
-      context.waitForEvent("page", { timeout: 6000 }),
-      trigger.click(),
-    ]);
-    return popup;
+  const iframe = page.locator('iframe[title="SEER 登录"]');
+  const attempts = new Set();
+  const attemptOf = (response) => {
+    const req = response.request();
+    assert.equal(req.method(), "POST");
+    assert.equal(req.headers().origin, new URL(page.url()).origin);
+    assert.match(req.headers()["content-type"], /^application\/x-www-form-urlencoded(?:;|$)/);
+    assert.match(req.postData(), /^attempt=[a-f0-9]{32}$/);
+    return new URLSearchParams(req.postData()).get("attempt");
   };
-  const popupResult = async (status, trigger = sso) => {
-    const origin = new URL(page.url()).origin;
-    const endpoint = origin + base;
-    const [start, callback, pickup, popup] = await Promise.all([
-      context.waitForEvent("response", {
-        predicate: (res) => res.url() === endpoint + "login",
-        timeout: 6000,
-      }),
-      context.waitForEvent("response", {
-        predicate: (res) => res.url().startsWith(endpoint + "callback?"),
-        timeout: 6000,
-      }),
-      // Early polls can precede either the login cookie or the completed callback.
-      page.waitForResponse(
-        (res) => res.url() === endpoint + "complete" && ![202, 404].includes(res.status()),
-      ),
-      inPopup(trigger),
-    ]);
+  const startFrame = async (trigger = sso) => {
+    const endpoint = new URL(page.url()).origin + base;
+    const [start] = await Promise.all([page.waitForResponse(endpoint + "frame"), trigger.click()]);
     assert.equal(start.status(), 303);
+    assert.notEqual(start.frame(), page.mainFrame());
+    const target = new URL(start.headers().location);
+    assert.equal(target.origin + target.pathname, provider.issuer + "/oauth2/authorize");
+    const id = attemptOf(start);
+    assert.equal(attempts.has(id), false);
+    attempts.add(id);
+    inPlace();
+    return id;
+  };
+  const frameResult = async (status, trigger = sso) => {
+    const endpoint = new URL(page.url()).origin + base;
+    const [callback, pickup, id] = await Promise.all([
+      page.waitForResponse((res) => {
+        const url = new URL(res.url());
+        return url.origin + url.pathname === endpoint + "callback";
+      }),
+      page.waitForResponse(endpoint + "complete"),
+      startFrame(trigger),
+    ]);
     assert.equal(callback.status(), 200);
+    assert.notEqual(callback.frame(), page.mainFrame());
+    assert.match(callback.headers()["content-security-policy"], /frame-ancestors 'self'/);
+    assert.doesNotMatch(await callback.text(), /<script/i);
     assert.equal(pickup.status(), status);
-    assert.equal(start.request().method(), "POST");
-    assert.equal(pickup.request().method(), "POST");
-    const id = new URLSearchParams(start.request().postData()).get("attempt");
-    assert.match(id, /^[a-f0-9]{32}$/);
-    assert.deepEqual([...new URLSearchParams(pickup.request().postData())], [["attempt", id]]);
-    if (!popup.isClosed()) await popup.waitForEvent("close", { timeout: 6000 });
+    assert.equal(attemptOf(pickup), id);
+    assert.equal(pickup.frame(), page.mainFrame());
+    await iframe.waitFor({ state: "detached" });
+    inPlace();
     return pickup.json();
   };
   const review = async (database) => {
-    const result = await popupResult(403);
+    const result = await frameResult(403);
     await phase("review");
     const { id } = database
       .prepare(
@@ -206,7 +229,7 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   const fits = async () =>
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto(enrollment.origin);
+  await visit(enrollment.origin);
   await page.getByText(/当前仅登记账号/).waitFor();
   await sso.waitFor();
   await fits();
@@ -237,59 +260,172 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   await fits();
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(admin.origin);
+  await visit(admin.origin);
   await sso.waitFor();
   assert.equal(await page.locator("input[type=password]").count(), 0);
   assert.equal(await page.getByText(/当前仅登记账号/).count(), 0);
-  assert.ok(
-    await sso.evaluate((element) => getComputedStyle(element, "::before").maskImage !== "none"),
-  );
+  const logo = await sso.evaluate(async (button) => {
+    const style = getComputedStyle(button, "::before");
+    const image = new Image();
+    image.src = style.maskImage.match(/^url\("(.+)"\)$/)[1];
+    await image.decode();
+    const asset = await fetch(image.src);
+    const digest = await crypto.subtle.digest("SHA-256", await asset.arrayBuffer());
+    return {
+      artwork: Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""),
+      size: [style.width, style.height],
+      mask: [style.maskPosition, style.maskSize, style.maskRepeat],
+      color: style.backgroundColor,
+      gap: getComputedStyle(button).columnGap,
+    };
+  });
+  assert.deepEqual(logo, {
+    // Figma 0:5, including the original transparent margins.
+    artwork: "fc2295c3c81cb9a52842301026f78ccc110110a552b542a47ac9241ee6f3baab",
+    size: ["22px", "22px"],
+    mask: ["50% 50%", "contain", "no-repeat"],
+    color: "rgb(255, 255, 255)",
+    gap: "10px",
+  });
   await fits();
   // The host survives the entire authorization round trip, including denial and retry.
   await page.evaluate(() => {
     window.hostLoaded = true;
   });
-  // Obtain the real pending reference via the SDK before linking the local account.
+  // Obtain the pending reference before linking the local account.
   assert.equal(approve(db, await review(db), "admin", ownerOf(db, owner.id)), "linked");
   provider.settings.cancel = true;
-  assert.deepEqual(await popupResult(403, button("核验后重新登录")), { error: "access_denied" });
+  assert.deepEqual(await frameResult(403, button("核验后重新登录")), { error: "access_denied" });
   await phase("denied");
   provider.settings.cancel = false;
   provider.settings.group = false;
-  assert.deepEqual(await popupResult(403), { error: "access_denied" });
+  assert.deepEqual(await frameResult(403), { error: "access_denied" });
   await phase("denied");
   provider.settings.group = true;
   provider.settings.exchangeStatus = 503;
-  assert.deepEqual(await popupResult(503), { error: "verification_unavailable" });
+  assert.deepEqual(await frameResult(503), { error: "verification_unavailable" });
   await phase("unavailable");
   provider.settings.exchangeStatus = undefined;
 
-  // Hold the issuer open so we can check opener isolation and explicit cancellation.
+  // Hold a real cross-origin authorization page. Only the callback can start pickup.
   provider.settings.holdAuthorization = true;
-  const held = await inPopup();
-  await held.getByText("SEER").waitFor();
-  assert.equal(await held.evaluate(() => window.opener === null), true);
+  await page.setViewportSize({ width: 375, height: 812 });
+  const held = page.frameLocator('iframe[title="SEER 登录"]').getByText("SEER");
   const flows = () => db.prepare("SELECT count(*) AS n FROM community_sdk_logins").get().n;
+  const pending = await startFrame();
+  await held.waitFor();
+  await fits();
+  assert.ok(
+    await iframe.evaluate((element) => element.offsetWidth === element.parentElement.clientWidth),
+  );
+  assert.equal(await iframe.getAttribute("sandbox"), "allow-scripts allow-forms allow-same-origin");
+  assert.equal(
+    await iframe.getAttribute("name"),
+    await page.locator("form").getAttribute("target"),
+  );
+  assert.ok(!(await iframe.getAttribute("name")).includes(pending));
   assert.equal(flows(), 1);
+  const before = responses.length;
+  const resize = (
+    height,
+    source = true,
+    origin = "https://id-embed.seeridia.link",
+    type = "seer.frame",
+  ) =>
+    iframe.evaluate(
+      (element, args) => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: args.source ? element.contentWindow : window,
+            origin: args.origin,
+            data: { type: args.type, height: args.height },
+          }),
+        );
+      },
+      { height, source, origin, type },
+    );
+  await resize(180);
+  await page.waitForFunction(() => document.querySelector("iframe").offsetHeight === 180);
+  await resize(179);
+  await resize(461);
+  await resize("320");
+  await resize(320, false);
+  await resize(320, true, provider.origin);
+  await resize(320, true, undefined, "authenticated");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await held.waitFor();
+  assert.equal(await iframe.evaluate((element) => element.offsetHeight), 180);
+  await resize(460);
+  await page.waitForFunction(() => document.querySelector("iframe").offsetHeight === 460);
+  assert.deepEqual(responses.slice(before), []);
   const [cancelled] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
     button("取消登录").click(),
   ]);
   assert.equal(cancelled.status(), 204);
+  assert.equal(attemptOf(cancelled), pending);
   await phase("cancelled");
+  assert.equal(await iframe.count(), 0);
   assert.equal(flows(), 0);
+  const leaving = await startFrame();
+  await held.waitFor();
+  const beforeLeave = responses.length;
+  const [discarded] = await Promise.all([
+    page.waitForResponse(admin.origin + base + "cancel"),
+    page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide"));
+      window.dispatchEvent(new PageTransitionEvent("pagehide"));
+    }),
+  ]);
+  assert.equal(attemptOf(discarded), leaving);
+  await phase("cancelled");
+  assert.deepEqual(responses.slice(beforeLeave), [[base + "cancel", 204]]);
+  assert.equal(flows(), 0);
+  await page.clock.install();
+  const retry = await startFrame();
+  await held.waitFor();
+  const [expired] = await Promise.all([
+    page.waitForResponse(admin.origin + base + "cancel"),
+    page.clock.fastForward(180_001),
+  ]);
+  assert.equal(attemptOf(expired), retry);
+  await phase("expired");
+  assert.equal(flows(), 0);
+  inPlace();
+  await page.setViewportSize({ width: 1440, height: 900 });
   provider.settings.holdAuthorization = false;
-
   // A successful exchange is insufficient if the grant is denied at pickup.
   provider.settings.check = (send) => send({}, 403);
-  assert.deepEqual(await popupResult(403), { error: "access_denied" });
+  assert.deepEqual(await frameResult(403), { error: "access_denied" });
   await phase("denied");
   assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
   provider.settings.check = null;
+  // Hold the SDK read across cancellation and a second pickup. Even for the same
+  // user, the first confirmation must not admit the second attempt.
+  const sessionUrl = admin.origin + base + "session";
+  const delayed = Promise.withResolvers();
+  await page.route(sessionUrl, (route) => delayed.resolve(route), { times: 1 });
+  const [firstPickup] = await Promise.all([frameResult(200), page.waitForRequest(sessionUrl)]);
+  await phase("checking");
+  const pendingRead = await delayed.promise;
+  const firstSession = await pendingRead.fetch();
+  assert.deepEqual(await firstSession.json(), firstPickup);
+  const [abandoned] = await Promise.all([
+    page.waitForResponse(admin.origin + base + "cancel"),
+    button("取消登录").click(),
+  ]);
+  assert.equal(abandoned.status(), 204);
+  await phase("cancelled");
+  assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
   const checks = provider.settings.checks;
-  const [confirmed, success] = await Promise.all([
-    page.waitForResponse(admin.origin + base + "session"),
-    popupResult(200),
+  const success = await frameResult(200);
+  await phase("checking");
+  assert.equal(await button("添加赞助者").count(), 0);
+  const [confirmed] = await Promise.all([
+    page.waitForResponse(
+      (response) => response.url() === sessionUrl && response.request() !== pendingRead.request(),
+    ),
+    pendingRead.fulfill({ response: firstSession }),
   ]);
   assert.equal(success.status, "authenticated");
   assert.equal(success.user.id, owner.public_id);
@@ -347,20 +483,29 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   assert.equal(db.prepare("SELECT name FROM entries WHERE id=?").get(id).name, "已更新");
   provider.settings.group = true;
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.evaluate(() => {
-    window.open = () => null;
-  });
-  await sso.click();
-  await phase("blocked");
+  // A valid pickup cannot admit a different session or resurrect the revoked editor.
+  await page.route(
+    admin.origin + base + "session",
+    (route) =>
+      route.fulfill({
+        json: { status: "authenticated", user: { id: "other", displayName: "Other" } },
+      }),
+    { times: 1 },
+  );
+  const beforeRetry = responses.length;
+  assert.deepEqual(await frameResult(200), success);
+  await phase("unconfirmed");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  assert.equal(await button("退出").count(), 0);
+  assert.equal(
+    responses.slice(beforeRetry).some(([path]) => path === "/api/entries"),
+    false,
+  );
   await fits();
-  const [redirect] = await Promise.all([
-    page.waitForResponse(admin.origin + base + "login"),
-    button("在当前页继续").click(),
-  ]);
-  assert.equal(redirect.status(), 303);
-  assert.equal(new URLSearchParams(redirect.request().postData()).has("attempt"), false);
+  await button("重新确认登录状态").click();
   await button("退出").waitFor();
-  assert.equal(await page.evaluate(() => window.hostLoaded), undefined);
+  assert.equal(await page.evaluate(() => window.hostLoaded), true);
+  inPlace();
   page.once("dialog", (dialog) => dialog.accept());
   const [removed] = await Promise.all([page.waitForResponse(entry), button("删除 已更新").click()]);
   assert.equal(removed.request().method(), "DELETE");
@@ -374,7 +519,8 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   assert.equal(logout.status(), 204);
   await sso.waitFor();
   assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
-  await page.goto(recovery.origin);
+  inPlace();
+  await visit(recovery.origin);
   await page.getByLabel("管理员恢复密码").waitFor();
   assert.equal(await sso.count(), 0);
   await page.getByLabel("管理员恢复密码").fill(password);
@@ -383,4 +529,5 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await button("退出").click();
   await button("登录").waitFor();
+  inPlace();
 });

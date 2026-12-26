@@ -39,14 +39,17 @@
 
 ### 登录与退出
 
-管理端使用 npm 发布的 `@seeridia/authority`、`@seeridia/authority-react` 和 `@seeridia/authority-server`。三个包固定为 `0.1.0`。升级时一起更新版本及 pnpm 锁文件，运行单元测试和浏览器验收。
+管理端使用 npm 发布的 `@seeridia/authority`、`@seeridia/authority-react` 和 `@seeridia/authority-server`。三个包固定为 `0.1.4`。登录按钮使用 `@seeridia/authority/brand/button.css` 的 `.seer-button` 和随包提供的原版 SEER 花标。升级时一起更新版本及 pnpm 锁文件，运行单元测试和浏览器验收。
 
-私网 SSO 入口通过 `GET /api/admin/login-options` 声明 `sso` 与 `sdk`。SDK 在同一源的 `/api/admin/oidc` 下提供以下接口。
+私网 SSO 入口通过 `GET /api/admin/login-options` 声明 `sso` 与 `sdk`。登录卡片通过同源 `/api/admin/oidc/frame` 在原页内启动 SDK 事务。仅表单框架进入 `https://id-embed.seeridia.link/api/v1/frame`。该独立域名由 SEER 私网网关提供，必须走 EasyTier，不能改用公网回源。缺少私网证明时，规范签发方的管理授权请求会返回 `invalid_request`。密码、动态码与授权确认只交给身份中心。父页仅接受指定窗口和来源的高度通知。
+
+下表路径均相对于 `/api/admin/oidc`。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| POST | `/login` | 发起授权，弹窗被拦截时可在当前页继续 |
-| GET | `/callback` | 处理中心回调。弹窗仅唤醒原页，不传身份和凭据 |
+| POST | `/frame` | 以随机登录标识启动站内嵌入流程，仅在私网管理入口开放 |
+| POST | `/login` | 保留原 SDK 标准入口，站内按钮使用嵌入流程 |
+| GET | `/callback` | 处理中心回调。框架返回同源空白确认页，仅唤醒原页，不传身份和凭据 |
 | POST | `/complete` | 原页凭浏览器证明和本次登录标识领取结果，发证前再次复核 |
 | POST | `/cancel` | 取消匹配的登录，撤销尚未送达浏览器的对应会话 |
 | GET | `/session` | 在线复核，只返回必要的公开账号信息 |
