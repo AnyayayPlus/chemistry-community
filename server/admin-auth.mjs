@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
-import { activeProvider, hash, resolveLogin, transaction } from "./account-store.mjs";
+import { activeProvider, hash, transaction } from "./account-store.mjs";
 
 const basePath = "/api/admin/oidc";
 const maxAge = 4 * 3600_000;
@@ -67,7 +67,11 @@ function loginStore(db, settings, context) {
 }
 
 const grant = (result) => result && { accessId: result.accessId, expiresAt: result.expires };
-const user = (id, name) => ({ id, displayName: name || "社区管理员" });
+// No reader profile, email or local administrator record is needed for a grant.
+export function adminId({ issuer, clientId }, subject) {
+  return "admin-" + hash(JSON.stringify([issuer, clientId, subject]));
+}
+const user = (id) => ({ id, displayName: "社区管理员" });
 const cookieHeaders = (request) => ({ cookie: request.headers.get("cookie") || "" });
 
 export function adminAuth(
@@ -75,19 +79,14 @@ export function adminAuth(
   settings,
   { cookie, sessionDigest, readLocal, verifySession, removeSession, containsControl },
 ) {
-  const { access, issuer, clientId, adminSubject, enrollOnly, version } = settings;
+  const { access, issuer, clientId, version } = settings;
   // Never share transaction evidence or release diagnostics between concurrent requests.
   const context = new AsyncLocalStorage();
   const active = () => activeProvider(db, "admin", settings);
-  const binding = db.prepare(`SELECT l.id,l.account_id,a.public_id,a.display_name
-    FROM community_identity_links l JOIN community_accounts a ON l.account_id=a.id
-    WHERE l.purpose='admin' AND l.source='authority' AND l.issuer=? AND l.subject=?
-    AND l.status='active' AND a.disabled=0`);
   function authorized({ subject, user }) {
-    if (enrollOnly || subject !== adminSubject || !active()) return false;
-    const row = binding.get(issuer, subject);
-    return row && row.public_id === user.id ? row : false;
+    return Boolean(subject && user.id === adminId(settings, subject) && active());
   }
+
   const store = loginStore(db, settings, context);
   const auth = settings.createAdminAuth({
     basePath,
@@ -98,13 +97,7 @@ export function adminAuth(
       async exchange({ idToken, subject }) {
         // The SDK has already verified the signature, issuer, nonce, audience and UserInfo.
         // Retain the community's stricter single-audience, sid and verified email rules.
-        if (
-          !active() ||
-          idToken.length > 16384 ||
-          subject.length > 255 ||
-          containsControl(subject) ||
-          (!enrollOnly && subject !== adminSubject)
-        )
+        if (!active() || idToken.length > 16384 || subject.length > 255 || containsControl(subject))
           return null;
         const claims = JSON.parse(Buffer.from(idToken.split(".")[1], "base64url").toString());
         if (
@@ -142,16 +135,10 @@ export function adminAuth(
         (claimed !== undefined && claimed !== email)
       )
         return null;
-      return transaction(db, () => {
-        if (!active() || !store.claimed()) return null;
-        const { link, reviewId } = resolveLogin(db, settings, subject, email, Date.now());
-        if (reviewId) return { status: "review", reference: reviewId };
-        if (!link || enrollOnly) return null;
-        const row = binding.get(issuer, subject);
-        return row ? user(row.public_id, row.display_name) : null;
-      });
+      if (!active() || !store.claimed()) return null;
+      return user(adminId(settings, subject));
     },
-    authorize: (session) => Boolean(authorized(session)),
+    authorize: authorized,
     readSession(request) {
       const digest = sessionDigest(cookieHeaders(request), "admin");
       const row = readLocal(digest, "admin");
@@ -159,12 +146,12 @@ export function adminAuth(
       return {
         issuer,
         clientId,
-        subject: adminSubject,
+        subject: row.admin_subject,
         sessionId: digest,
         loginAttempt: row.login_attempt,
         accessId: row.access_id,
         expiresAt: row.expires,
-        user: user(row.public_id, row.display_name),
+        user: user(row.public_id),
       };
     },
     createSession({ session }) {
@@ -172,20 +159,20 @@ export function adminAuth(
       const digest = hash(token);
       const seconds = transaction(db, () => {
         const now = Date.now();
-        const link = authorized(session);
         const ttl = Math.floor((session.expiresAt - now) / 1000);
-        if (!link || ttl <= 0) throw new Error("Invalid administrator session");
-        // Existing triggers also reject revoked admissions and changed account bindings.
+        if (!session.accessId || !authorized(session) || ttl <= 0)
+          throw new Error("Invalid administrator session");
+        // The revocation trigger also covers a notice received before pickup.
         db.prepare(
           "DELETE FROM community_sessions WHERE purpose='admin' AND (expires<=? OR last_active<=?)",
         ).run(now, now - 1800000);
         db.prepare(`INSERT INTO community_sessions
-          (digest,account_id,purpose,expires,identity_link_id,provider_version,access_id,last_active,login_attempt)
+          (digest,account_id,purpose,expires,admin_subject,provider_version,access_id,last_active,login_attempt)
           VALUES(?,?,'admin',?,?,?,?,?,?)`).run(
           digest,
-          link.account_id,
+          session.user.id,
           session.expiresAt,
-          link.id,
+          session.subject,
           version,
           session.accessId,
           now,

@@ -149,13 +149,19 @@ function provider(env, purpose, seen) {
     env[admin ? "COMMUNITY_ADMIN_ORIGIN" : "COMMUNITY_SITE_ORIGIN"],
     production,
   );
-  const adminSubject = admin ? readSetting(env, "ADMIN_OIDC_SUB") : null;
-  const enrollOnly = admin && env.ADMIN_OIDC_ENROLL_ONLY === "true";
+  const legacyAdmin = admin && mode === "legacy";
+  const adminSubject = legacyAdmin ? readSetting(env, "ADMIN_OIDC_SUB") : null;
+  // Never silently expand an installation that still expects local approval.
+  if (
+    admin &&
+    (env.ADMIN_OIDC_ENROLL_ONLY === "true" ||
+      (!legacyAdmin && (env.ADMIN_OIDC_SUB || env.ADMIN_OIDC_SUB_FILE)))
+  )
+    throw new Error("Remove obsolete administrator restrictions before enabling SEER admission");
   if (
     !clientId?.trim() ||
     !secret?.trim() ||
-    (admin && !enrollOnly && !adminSubject?.trim()) ||
-    (enrollOnly && (adminSubject || mode !== "authority")) ||
+    (legacyAdmin && !adminSubject?.trim()) ||
     !["legacy", "authority"].includes(mode)
   )
     throw new Error("Incomplete " + prefix + " configuration");
@@ -174,7 +180,7 @@ function provider(env, purpose, seen) {
       clientId,
       callback,
       adminSubject,
-      enrollOnly,
+      admin && mode === "authority" ? "direct-admission-v1" : false,
       mode,
       accessUrl,
       env[prefix + "VERSION"] ?? "1",
@@ -241,7 +247,6 @@ function provider(env, purpose, seen) {
     issuer,
     clientId,
     adminSubject: adminSubject ?? null,
-    enrollOnly,
     version,
     access: mode === "authority" ? validatedAccess(env, prefix, serviceKey, purpose, seen) : null,
     ...(admin &&

@@ -219,7 +219,10 @@ export async function testIssuer({ legacy = false } = {}) {
         [prefix + "ACCESS_SECRET"]: client.service,
       }),
       ...(admin
-        ? { COMMUNITY_ADMIN_ORIGIN: "http://127.0.0.1:3000", ADMIN_OIDC_SUB: "directory-admin" }
+        ? {
+            COMMUNITY_ADMIN_ORIGIN: "http://127.0.0.1:3000",
+            ...(legacy && { ADMIN_OIDC_SUB: "directory-admin" }),
+          }
         : { COMMUNITY_SITE_ORIGIN: "http://127.0.0.1:5173" }),
     };
   }

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { approve, ownerOf } from "./support/community.mjs";
 import { serveCommunity } from "./support/http.mjs";
 import { testIssuer } from "./support/issuer.mjs";
 
@@ -103,23 +102,11 @@ function adminSessions(db) {
   return db.prepare("SELECT count(*) AS n FROM community_sessions WHERE purpose='admin'").get().n;
 }
 
-function pendingId(db, purpose) {
-  const row = db
-    .prepare("SELECT id FROM community_identity_reviews WHERE purpose=? AND status='pending'")
-    .get(purpose);
-  assert.ok(row);
-  return row.id;
-}
-
-async function setup(t, { enrollOnly = false, frameOrigin } = {}) {
+async function setup(t, { frameOrigin } = {}) {
   const issuer = await testIssuer();
   t.after(issuer.close);
   const env = { ...issuer.environment(), ...issuer.environment("admin") };
   if (frameOrigin !== undefined) env.SEER_FRAME_ORIGIN = frameOrigin;
-  if (enrollOnly) {
-    env.ADMIN_OIDC_ENROLL_ONLY = "true";
-    env.ADMIN_OIDC_SUB = "";
-  } else issuer.identity.sub = env.ADMIN_OIDC_SUB;
   const { db, send } = await serveCommunity(t, env);
   const admin = env.COMMUNITY_ADMIN_ORIGIN;
   const reader = env.COMMUNITY_SITE_ORIGIN;
@@ -176,30 +163,6 @@ async function setup(t, { enrollOnly = false, frameOrigin } = {}) {
     return { id, callback, cookie: proof.split(";")[0], embedded };
   }
 
-  async function readerLogin() {
-    const start = await send(reader, "/api/account/login?returnTo=%2Flesson.html", {
-      method: "POST",
-      headers: { origin: reader },
-    });
-    const callback = await authorize(start, reader);
-    const proof = cookie(start, "cc_flow_" + callback.searchParams.get("state"));
-    assert.ok(proof);
-    return finish({ callback, cookie: proof });
-  }
-
-  async function linkAdmin() {
-    assert.equal((await readerLogin()).status, 403);
-    assert.equal(approve(db, pendingId(db, "reader")), "new");
-    assert.equal((await readerLogin()).status, 303);
-    const owner = ownerOf(db, db.prepare("SELECT id FROM community_accounts").get().id);
-    const flow = await begin();
-    ready(await finish(flow), flow);
-    const reference = pendingId(db, "admin");
-    json(await complete(flow), 403, { status: "review", reference });
-    assert.equal(approve(db, reference, "admin", owner), "linked");
-    return owner;
-  }
-
   return {
     admin,
     reader,
@@ -212,7 +175,6 @@ async function setup(t, { enrollOnly = false, frameOrigin } = {}) {
     cancel,
     session,
     entries,
-    linkAdmin,
     issuer: issuer.issuer,
     settings: issuer.settings,
     identity: issuer.identity,
@@ -246,15 +208,12 @@ test("the configured frame origin only changes the embedded authorization destin
   for (const embedded of [true, false]) {
     const flow = await begin({ embedded });
     ready(await finish(flow), flow);
-    const result = json(await complete(flow), 403);
-    assert.equal(result.status, "review");
+    assert.equal(json(await complete(flow), 200).status, "authenticated");
   }
 });
 
 test("a cross-site iframe without the login cookie can only retry the callback", async (t) => {
-  const { admin, begin, finish, send, complete, settings, db } = await setup(t, {
-    enrollOnly: true,
-  });
+  const { admin, begin, finish, send, complete, settings, db } = await setup(t);
   const flow = await begin();
   const { callback } = flow;
   const visit = (headers) => send(admin, callback.pathname + callback.search, { headers });
@@ -283,9 +242,9 @@ test("a cross-site iframe without the login cookie can only retry the callback",
   ready(await finish(flow), flow);
   assert.equal(settings.exchanges, 1);
   expired(await complete({ ...flow, cookie: "" }));
-  json(await complete(flow), 403, { status: "review", reference: pendingId(db, "admin") });
+  assert.equal(json(await complete(flow), 200).status, "authenticated");
   expired(await complete(flow));
-  assert.equal(adminSessions(db), 0);
+  assert.equal(adminSessions(db), 1);
 });
 
 test("admin SDK accepts only same-origin forms with one valid attempt", async (t) => {
@@ -391,8 +350,7 @@ test("a callback with both code and error fails validation before exchange", asy
 });
 
 test("expired SDK rows cannot be used for callback or pickup", async (t) => {
-  const { begin, finish, complete, db, linkAdmin, settings } = await setup(t);
-  await linkAdmin();
+  const { begin, finish, complete, db, settings } = await setup(t);
   const expire = () => {
     const result = db
       .prepare("UPDATE community_sdk_logins SET expires=1 WHERE expires>?")
@@ -412,27 +370,30 @@ test("expired SDK rows cannot be used for callback or pickup", async (t) => {
   assert.equal(adminSessions(db), 0);
 });
 
-test("enrollment only returns the pending reference and never opens management", async (t) => {
-  const { begin, finish, complete, session, entries, db, settings } = await setup(t, {
-    enrollOnly: true,
-  });
+test("first admission issues an admin session without a local account or review", async (t) => {
+  const { begin, finish, complete, session, entries, db, identity } = await setup(t);
   const flow = await begin();
-  const response = await finish(flow);
-  ready(response, flow);
-  const reference = pendingId(db, "admin");
-  assert.ok(!response.text.includes(reference));
-  json(await complete(flow), 403, { status: "review", reference });
-  expired(await complete(flow));
-  json(await session(flow.cookie), 200, { status: "anonymous" });
-  assert.equal((await entries(flow.cookie)).status, 401);
-  assert.equal(settings.releases, 1);
+  ready(await finish(flow), flow);
   assert.equal(adminSessions(db), 0);
+  assert.equal((await entries(flow.cookie)).status, 401);
+  const response = await complete(flow);
+  const result = json(response, 200);
+  assert.equal(result.status, "authenticated");
+  assert.ok(!response.text.includes(identity.sub) && !response.text.includes(identity.email));
+  const auth = cookie(response, "cc_admin");
+  json(await session(auth), 200, result);
+  json(await entries(auth), 200, []);
+  for (const table of [
+    "community_accounts",
+    "community_identity_links",
+    "community_identity_reviews",
+  ])
+    assert.equal(db.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  assert.equal(adminSessions(db), 1);
 });
 
 test("one callback and one pickup win concurrent requests and bridge the existing admin session", async (t) => {
-  const { db, begin, finish, complete, session, entries, post, linkAdmin, settings } =
-    await setup(t);
-  const owner = await linkAdmin();
+  const { db, begin, finish, complete, session, entries, post, settings } = await setup(t);
   const flow = await begin();
   const exchanges = settings.exchanges;
   const callbacks = await Promise.all([finish(flow), finish(flow)]);
@@ -460,10 +421,10 @@ test("one callback and one pickup win concurrent requests and bridge the existin
   results.filter((r) => r.status === 404).forEach(expired);
   assert.equal(settings.checks, checks + 1);
   const response = results.find((r) => r.status === 200);
-  const result = json(response, 200, {
-    status: "authenticated",
-    user: { id: owner.publicId, displayName: "社区管理员" },
-  });
+  const result = json(response, 200);
+  assert.equal(result.status, "authenticated");
+  assert.ok(result.user.id);
+  assert.equal(result.user.displayName, "社区管理员");
   const auth = cookie(response, "cc_admin");
   assert.ok(auth);
   assert.match(
@@ -488,9 +449,7 @@ test("one callback and one pickup win concurrent requests and bridge the existin
 });
 
 test("only a claimed admin session can manage entries, and revocation stops writes", async (t) => {
-  const { admin, send, begin, finish, complete, entries, session, settings, linkAdmin } =
-    await setup(t);
-  await linkAdmin();
+  const { admin, send, begin, finish, complete, entries, session, settings } = await setup(t);
   const flow = await begin();
   ready(await finish(flow), flow);
   const entry = { category: "members", name: "成员", links: [], position: 0 };
@@ -517,8 +476,7 @@ test("only a claimed admin session can manage entries, and revocation stops writ
 });
 
 test("a cancel with a session cookie must match its original login attempt", async (t) => {
-  const { begin, finish, complete, cancel, entries, linkAdmin, settings } = await setup(t);
-  await linkAdmin();
+  const { begin, finish, complete, cancel, entries, settings } = await setup(t);
   const flow = await begin();
   ready(await finish(flow), flow);
   const result = await complete(flow);
@@ -572,20 +530,34 @@ for (const [reason, options, status] of /** @type {[string, object, number][]} *
   });
 }
 
-test("a different subject cannot enroll as the configured administrator", async (t) => {
-  const { identity, begin, finish, complete, db } = await setup(t);
-  identity.sub = "different-subject";
-  const flow = await begin();
-  ready(await finish(flow), flow);
-  json(await complete(flow), 403, { error: "access_denied" });
-  assert.equal(adminSessions(db), 0);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM community_identity_reviews").get().n, 0);
+test("same-email admins have independent sessions and stable identities without pre-approval", async (t) => {
+  const { identity, begin, finish, complete, session, entries, post, db } = await setup(t);
+  const signIn = async (subject) => {
+    identity.sub = subject;
+    const flow = await begin();
+    ready(await finish(flow), flow);
+    const response = await complete(flow);
+    const result = json(response, 200);
+    assert.equal(result.status, "authenticated");
+    return { result, auth: cookie(response, "cc_admin") };
+  };
+  const a = await signIn("first-subject");
+  const b = await signIn("second-subject");
+  assert.notEqual(a.result.user.id, b.result.user.id);
+  for (const { auth, result } of [a, b]) {
+    json(await session(auth), 200, result);
+    json(await entries(auth), 200, []);
+  }
+  empty(await post("logout", {}, a.auth));
+  assert.equal((await entries(a.auth)).status, 401);
+  json(await entries(b.auth), 200, []);
+  assert.deepEqual((await signIn("first-subject")).result, a.result);
+  assert.equal(adminSessions(db), 2);
 });
 
 for (const status of [403, 503]) {
   test("pickup rechecks admission and releases the pending grant on " + status, async (t) => {
-    const { settings, begin, finish, complete, linkAdmin, db } = await setup(t);
-    await linkAdmin();
+    const { settings, begin, finish, complete, db } = await setup(t);
     const flow = await begin();
     ready(await finish(flow), flow);
     const { checks, releases } = settings;
@@ -603,21 +575,25 @@ for (const status of [403, 503]) {
   });
 }
 
-test("blocking the local admin link between callback and pickup prevents issuance", async (t) => {
-  const { db, linkAdmin, begin, finish, complete, settings } = await setup(t);
-  await linkAdmin();
+test("an admission revoked before pickup cannot commit a session", async (t) => {
+  const { db, begin, finish, complete, settings } = await setup(t);
   const flow = await begin();
   ready(await finish(flow), flow);
   const releases = settings.releases;
-  db.exec("UPDATE community_identity_links SET status='blocked' WHERE purpose='admin'");
-  json(await complete(flow), 403, { error: "access_denied" });
+  settings.check = (send, grant) => {
+    db.prepare("INSERT INTO community_revocations VALUES ('admin',?,?)").run(
+      grant.accessId,
+      Date.now(),
+    );
+    send(grant);
+  };
+  assert.notEqual((await complete(flow)).status, 200);
   assert.equal(settings.releases, releases + 1);
   assert.equal(adminSessions(db), 0);
 });
 
 test("unexpected bridge storage failure releases the grant without exposing diagnostics", async (t) => {
-  const { db, linkAdmin, begin, finish, complete, settings } = await setup(t);
-  await linkAdmin();
+  const { db, begin, finish, complete, settings } = await setup(t);
   const releases = settings.releases;
   db.exec(`CREATE TRIGGER local_fixture BEFORE INSERT ON community_sessions
     WHEN NEW.purpose='admin' BEGIN SELECT RAISE(ABORT,'local_fixture_failure'); END;`);
@@ -630,8 +606,7 @@ test("unexpected bridge storage failure releases the grant without exposing diag
 });
 
 test("cancel and logout release a ready grant exactly once before pickup", async (t) => {
-  const { db, linkAdmin, begin, finish, complete, cancel, post, settings } = await setup(t);
-  await linkAdmin();
+  const { db, begin, finish, complete, cancel, post, settings } = await setup(t);
   for (const action of ["cancel", "logout"]) {
     const flow = await begin();
     ready(await finish(flow), flow);
@@ -649,8 +624,7 @@ test("cancel and logout release a ready grant exactly once before pickup", async
 
 for (const stage of ["exchange", "pickup"]) {
   test("cancel during " + stage + " wins against a late grant", { timeout: 10000 }, async (t) => {
-    const { settings, begin, finish, complete, db, cancel, linkAdmin } = await setup(t);
-    await linkAdmin();
+    const { settings, begin, finish, complete, db, cancel } = await setup(t);
     const flow = await begin();
     const started = Promise.withResolvers();
     const resume = Promise.withResolvers();
@@ -659,7 +633,7 @@ for (const stage of ["exchange", "pickup"]) {
     const before = sessions();
     assert.deepEqual(
       before.map((row) => row.purpose),
-      ["reader"],
+      [],
     );
     const hold = () => {
       started.resolve();
@@ -691,8 +665,7 @@ for (const stage of ["exchange", "pickup"]) {
 }
 
 test("full-page login issues the host session directly and returns to a local path", async (t) => {
-  const { begin, finish, linkAdmin, entries, settings } = await setup(t);
-  await linkAdmin();
+  const { begin, finish, entries, settings } = await setup(t);
   const returnTo = "/?view=admin#entries";
   const response = await finish(await begin({ id: null, returnTo }));
   assert.equal(response.status, 303);
@@ -708,8 +681,7 @@ test("full-page login issues the host session directly and returns to a local pa
 
 for (const action of ["cancel", "logout"]) {
   test(action + " before delivery of the new cookie revokes only that issuance", async (t) => {
-    const { linkAdmin, begin, finish, complete, cancel, post, entries, settings } = await setup(t);
-    await linkAdmin();
+    const { begin, finish, complete, cancel, post, entries, settings } = await setup(t);
     const issue = async () => {
       const flow = await begin();
       ready(await finish(flow), flow);
@@ -729,9 +701,7 @@ test(
   "a newer SDK session failure blocks an older in-flight write",
   { timeout: 10000 },
   async (t) => {
-    const { linkAdmin, begin, finish, complete, settings, session, send, admin, db } =
-      await setup(t);
-    await linkAdmin();
+    const { begin, finish, complete, settings, session, send, admin, db } = await setup(t);
     const flow = await begin();
     ready(await finish(flow), flow);
     const auth = cookie(await complete(flow), "cc_admin");
@@ -760,10 +730,10 @@ test(
 );
 
 test(
-  "cancelling an enrollment while exchanging the grant leaves no review",
+  "cancelling a first login while exchanging the grant leaves no review",
   { timeout: 10000 },
   async (t) => {
-    const { begin, finish, settings, cancel, db } = await setup(t, { enrollOnly: true });
+    const { begin, finish, settings, cancel, db } = await setup(t);
     const flow = await begin();
     const started = Promise.withResolvers(),
       resume = Promise.withResolvers();

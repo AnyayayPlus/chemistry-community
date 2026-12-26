@@ -45,7 +45,7 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 
 首页读取 `GET /api/public/editor-contributors`，文章传 `?path=<仓库相对 Markdown 路径>`。响应的 `contributors` 数组只含公开记录的数字 ID、署名和已合并投稿次数。账号投稿按稳定的账号 ID 归集，历史自填署名仍按原私有记录归集。以往没有投稿署名的 PR 沿用已有 Git 贡献记录。
 
-`Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。管理入口使用私网 HTTPS，并启用指定管理员的 SSO 或迁移期间的管理密码。服务公开 API 与管理 API 共用服务，应在网关区分路由访问权限。部署前检查资源、路由、备份和恢复方案，本项目不会自动创建云资源。
+`Dockerfile` 和 `compose.yaml` 可供本地试运行及后续 Dokploy 适配。数据必须持久化挂载到 `/data`，独立备份 SQLite 数据库并演练恢复。部署前检查资源和路由，在网关隔离公开 API 和管理 API。管理端通过私网 HTTPS 使用 SEER 登录。用 `COMMUNITY_RECOVERY_ORIGIN` 为密码救援保留独立的私网入口。本项目不会自动创建云资源。
 
 ### SEER Authority 和社区账号
 
@@ -59,9 +59,11 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 | 客户端密钥文件 | `COMMUNITY_OIDC_CLIENT_SECRET_FILE` | `ADMIN_OIDC_CLIENT_SECRET_FILE` |
 | 精确回调路径 | `/api/account/oidc/callback` | `/api/admin/oidc/callback` |
 
-私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。点击「使用 SEER 登录」后，在原卡片内完成密码、动态码和授权确认，管理页保持打开。凭据只提交给 SEER 私网表单。管理端与读者端分别配置客户端、服务凭据、证书和回调。管理权限还要求私网入口、指定管理组、本次 TOTP、已核验的主体和有效的社区关联，每次操作都要通过在线复核。
+私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。点击「使用 SEER 登录」，在原卡片内完成密码、动态码和授权确认。凭据只提交给 SEER 私网表单。
 
-使用 `ADMIN_OIDC_ENROLL_ONLY=true` 时，登录仅返回核验编号，不能读取或编辑名单。保留独立私网密码救援入口。详见[身份接入、核验与恢复](docs/authority.md)。
+SEER 按 `chemistry-admin` 的准入策略核验私网来源、管理组成员资格和本次 TOTP。首次获准即可登录，社区不创建本地账号或身份关联，每次受保护的管理请求都要通过在线复核。读者仍需核验并绑定社区账号。两端分别配置客户端、服务凭据、证书和回调，会话互不通用。
+
+**升级 SEER 管理登录前**，先从部署配置和容器环境中移除 `ADMIN_OIDC_ENROLL_ONLY`、`ADMIN_OIDC_SUB` 和 `ADMIN_OIDC_SUB_FILE`。旧限制仍生效时，新版会拒绝启动。回退旧版时须同时恢复原配置。详见[身份接入、迁移与恢复](docs/authority.md)。
 
 笔记站网关按路径将读者登录、回调、会话、署名、本人投稿、退出和 `/u/<公开ID>` 转给社区服务。公开署名使用 `GET /api/public/editor-contributors`；私网管理接口由内网入口提供。登录、回调、读者资料和本人投稿绕过边缘缓存。编辑器使用 `EDITOR_ACCOUNT_URL` 向私有 `POST /api/internal/editor-identity` 核实会话，使用 `EDITOR_CONTRIBUTIONS_URL` 登记稿件，两者使用同一个服务凭据。编辑器将 `EDITOR_ACCOUNT_COOKIE` 设为 `__Host-cc_reader`（HTTP 本地开发为 `cc_reader`），只转发笔记站的读者会话。
 
@@ -71,4 +73,4 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 
 推送 `main` 后，GitHub Actions 先检查构建、权限测试和浏览器登录流程。`MIGRATION_FREEZE=true` 会跳过发布。应用使用 `sha-<commit>` 标签，私网代理使用 `proxy-sha-<commit>` 标签。应用同时更新 `latest`。
 
-私网代理和应用必须使用同一提交。固定镜像的 Dokploy 实例要先拉取两张镜像，再同时更新两个服务的镜像引用并部署。只有 `DEPLOY_ENABLED=true` 才会调用 Webhook。Webhook 只请求重新部署当前编排，不会改写固定镜像。上线后核对镜像摘要、健康状态、共享网络、匿名访问边界和数据归属。回退使用已验证兼容的成对镜像并保留 SQLite 数据。
+私网代理和应用必须使用同一提交。固定镜像的 Dokploy 实例要先拉取两张镜像，再同时更新两个服务的镜像引用并部署。只有 `DEPLOY_ENABLED=true` 才会调用 Webhook。Webhook 只请求重新部署当前编排，不会改写固定镜像。上线后核对镜像摘要、健康状态、共享网络、匿名访问边界和数据归属。回退时一并恢复兼容的成对镜像和对应配置，保留 SQLite 数据。

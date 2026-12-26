@@ -10,7 +10,6 @@ import {
   begin,
   finishLogin,
   login,
-  ownerOf,
   pending,
   registerReader,
 } from "./support/community.mjs";
@@ -84,28 +83,51 @@ test("V20 · trusted origins, strict discovery, audience, issuer, nonce, UserInf
   assert.equal(db.prepare("SELECT count(*) AS n FROM community_sessions").get().n, 0);
 });
 
-test("V20 · enroll-only, identical subject, admin proof, idle, membership, owner and version checks", async (t) => {
-  const { db, env, service, issuer, settings } = await setup(t);
-  const reader = await registerReader(db, service);
-  const user = await service.current(reader.headers);
-  await assert.rejects(login(service, "admin"));
-  const enrolling = accounts(db, { ...env, ADMIN_OIDC_SUB: "", ADMIN_OIDC_ENROLL_ONLY: "true" });
+test("old administrator restrictions cannot be silently ignored during an upgrade", async (t) => {
+  const { db, env } = await setup(t);
+  for (const obsolete of [
+    { ADMIN_OIDC_ENROLL_ONLY: "true" },
+    { ADMIN_OIDC_SUB: "previous-admin" },
+    { ADMIN_OIDC_SUB_FILE: "/previous-admin" },
+  ]) {
+    assert.throws(() => accounts(db, { ...env, ...obsolete }), /obsolete administrator/);
+  }
+});
+
+test("a revocation notice for one admin leaves a second admin's grant intact", async (t) => {
+  const { db, service, settings, issuer } = await setup(t);
+  const first = await login(service, "admin");
+  const accessId = db.prepare("SELECT access_id FROM community_sessions").get().access_id;
+  issuer.identity.sub = "another-admin";
+  const second = await login(service, "admin");
+  settings.notices = [{ id: randomUUID(), accessId, lease: randomUUID() }];
+  assert.deepEqual(await consumeNotices(db, "admin", service.providers.admin.access), {
+    acknowledged: 1,
+    removed: 1,
+  });
+  assert.equal(await service.current(first.headers, "admin"), null);
+  assert.ok(await service.current(second.headers, "admin"));
+  db.exec("UPDATE community_sessions SET admin_subject='changed'");
+  assert.equal(await service.current(second.headers, "admin"), null);
+});
+
+test("V20 · Authority alone admits admins, including subjects with an unrelated reader account", async (t) => {
+  const { db, env, service: linked, settings } = await setup(t);
+  const reader = await registerReader(db, linked);
+  const user = await linked.current(reader.headers);
   settings.proof = false;
-  await assert.rejects(login(enrolling, "admin"), /Admission denied/);
+  await assert.rejects(login(linked, "admin"), /Admission denied/);
   settings.proof = true;
-  const reviewId = await pending(enrolling, "admin");
-  assert.equal(approve(db, reviewId, "admin"), "conflict");
-  assert.equal(approve(db, reviewId, "admin", ownerOf(db, user.id)), "linked");
-  assert.equal(await pending(enrolling, "admin"), reviewId);
-  assert.equal(
-    db.prepare("SELECT count(*) AS n FROM community_sessions WHERE purpose='admin'").get().n,
-    0,
-  );
-  const configured = { ...env, ADMIN_OIDC_SUB: issuer.identity.sub };
-  const linked = accounts(db, configured);
   assert.equal(await linked.current(reader.headers, "admin"), null);
   const admin = await login(linked, "admin");
-  assert.equal((await linked.current(admin.headers, "admin")).id, user.id);
+  const first = await linked.current(admin.headers, "admin");
+  assert.ok(first.id);
+  assert.notEqual(first.id, user.id);
+  assert.equal(db.prepare("SELECT count(*) n FROM community_accounts").get().n, 1);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM community_identity_reviews WHERE purpose='admin'").get().n,
+    0,
+  );
   assert.equal(await linked.current(admin.headers), null);
   const before = db
     .prepare("SELECT last_active,expires FROM community_sessions WHERE purpose='admin'")
@@ -134,7 +156,7 @@ test("V20 · enroll-only, identical subject, admin proof, idle, membership, owne
   assert.ok(await linked.current(reader.headers));
   const confirmed = await login(linked, "admin");
   const switching = await begin(linked, "admin");
-  const rotated = accounts(db, { ...configured, ADMIN_OIDC_VERSION: "next" });
+  const rotated = accounts(db, { ...env, ADMIN_OIDC_VERSION: "next" });
   assert.equal(await rotated.current(confirmed.headers, "admin"), null);
   await assert.rejects(finishLogin(linked, "admin", switching));
   assert.ok(await rotated.current(reader.headers));
@@ -143,11 +165,8 @@ test("V20 · enroll-only, identical subject, admin proof, idle, membership, owne
 });
 
 test("logout cancels only this browser's pending and claimed flows before session commit", async (t) => {
-  const { db, service, issuer, env, settings } = await setup(t);
-  const reader = await registerReader(db, service);
-  const owner = ownerOf(db, (await service.current(reader.headers)).id);
-  const linked = accounts(db, { ...env, ADMIN_OIDC_SUB: issuer.identity.sub });
-  assert.equal(approve(db, await pending(linked, "admin"), "admin", owner), "linked");
+  const { db, service: linked, settings } = await setup(t);
+  const reader = await registerReader(db, linked);
   for (const purpose of ["reader", "admin"]) {
     const other = purpose === "admin" ? "reader" : "admin";
     const active = purpose === "reader" ? reader : await login(linked, purpose);

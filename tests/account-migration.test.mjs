@@ -103,6 +103,81 @@ test("V18 · new-reader approval stays pending until both legacy NOT NULL constr
   );
 });
 
+test("upgrade replaces the old binding trigger and retires only old admin traffic", async (t) => {
+  const center = await testIssuer();
+  t.after(center.close);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const env = { ...center.environment(), ...center.environment("admin") };
+  const previous = accounts(db, env);
+  const reader = await registerReader(db, previous);
+  const { id } = await previous.current(reader.headers);
+  db.exec(`
+    DROP TRIGGER community_session_binding_v2;
+    ALTER TABLE community_sessions DROP COLUMN admin_subject;
+    CREATE TRIGGER community_session_binding BEFORE INSERT ON community_sessions
+      WHEN NEW.identity_link_id IS NULL
+      BEGIN SELECT RAISE(ABORT,'Missing old binding'); END;
+    UPDATE community_providers SET version='old-admin' WHERE purpose='admin';
+    INSERT INTO community_sdk_logins(key,value,expires,provider_version)
+      VALUES('pending','{}',9999999999999,'old-admin');
+    INSERT INTO community_sessions(digest, account_id, purpose, expires, provider_version, identity_link_id)
+      SELECT 'old', account_id, 'admin', expires, 'old-admin', identity_link_id FROM community_sessions;
+  `);
+  const current = accounts(db, env);
+  accountTables(db);
+  assert.equal(db.prepare("SELECT count(*) n FROM community_sdk_logins").get().n, 0);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM community_sessions WHERE purpose='admin'").get().n,
+    0,
+  );
+  assert.equal((await current.current(reader.headers)).id, id);
+  const admin = await login(current, "admin");
+  assert.notEqual((await current.current(admin.headers, "admin")).id, id);
+  assert.throws(
+    () =>
+      db.exec(`INSERT INTO community_sessions(digest,account_id,purpose,expires,admin_subject,access_id,provider_version,last_active)
+    VALUES('bad','unlinked','reader',9999999999999,'subject','grant','reader',1)`),
+    /Invalid community session binding/,
+  );
+  verifyDatabase(db);
+});
+
+test("Compose forwards old admin restrictions for startup validation", (t) => {
+  const env = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    ADMIN_OIDC_ENROLL_ONLY: "true",
+    ADMIN_OIDC_SUB: "previous",
+    ADMIN_OIDC_SUB_FILE: "/old",
+    ADMIN_TRUSTED_PEERS: "127.0.0.1",
+    ADMIN_INGRESS_SECRET_FILE: "/test",
+  };
+  if (spawnSync("docker", ["compose", "version"], { env }).status !== 0)
+    return t.skip("Docker Compose unavailable");
+  for (const overlay of [[], ["-f", "docs/authority-compose.yaml"]]) {
+    const result = spawnSync(
+      "docker",
+      [
+        "compose",
+        "--env-file",
+        "/dev/null",
+        "-f",
+        "compose.yaml",
+        ...overlay,
+        "config",
+        "--format",
+        "json",
+      ],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0);
+    const values = JSON.parse(result.stdout).services.community.environment;
+    for (const key of ["ADMIN_OIDC_ENROLL_ONLY", "ADMIN_OIDC_SUB", "ADMIN_OIDC_SUB_FILE"])
+      assert.equal(values[key], env[key]);
+  }
+});
+
 test("V18 · WAL backup, repeated expansion, interrupted rebuild, FK, triggers and ownership", async (t) => {
   const { db, root, owner } = originalDatabase(t, "https://old.example.test");
   const target = join(root, "snapshot.sqlite");
@@ -257,10 +332,11 @@ test("V18 · explicit ownership, pending conflicts, disabled accounts and indepe
   assert.equal(await both.current(oldAdmin.headers, "admin"), null);
   assert.ok(await both.current(next.headers));
   center.identity.sub = "directory-admin";
-  const adminReview = await pending(both, "admin");
-  assert.equal(approve(db, adminReview, "admin", owner("b")), "linked");
   const admin = await login(both, "admin");
-  assert.equal((await both.current(admin.headers, "admin")).id, "b");
+  const admitted = await both.current(admin.headers, "admin");
+  assert.ok(admitted);
+  assert.notEqual(admitted.id, "b");
+  assert.deepEqual(snapshot(), before);
   center.identity.sub = "inactive";
   center.identity.email = "changed@example.test";
   assert.equal(approve(db, await pending(both), "reader", owner("c")), "linked");
@@ -290,7 +366,7 @@ test("V18 · explicit ownership, pending conflicts, disabled accounts and indepe
   );
   const reverted = accounts(db, { ...old.environment(), ...center.environment("admin") });
   assert.equal(await reverted.current(fresh.headers), null);
-  assert.equal((await reverted.current(admin.headers, "admin")).id, "b");
+  assert.equal((await reverted.current(admin.headers, "admin")).id, admitted.id);
   old.identity.sub = "new";
   await assert.rejects(login(reverted));
   old.identity.sub = "local-reader";

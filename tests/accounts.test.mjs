@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { accounts } from "../server/accounts.mjs";
 import { editorContributions } from "../server/editor-contributions.mjs";
-import { approve, ownerOf, pending, startLogin, finishLogin } from "./support/community.mjs";
+import { approve, pending, startLogin, finishLogin } from "./support/community.mjs";
 import { testIssuer } from "./support/issuer.mjs";
 
 test("OIDC callback binds a verified subject to its draft, role and merged credits", async (t) => {
@@ -92,12 +92,9 @@ test("OIDC callback binds a verified subject to its draft, role and merged credi
   provider.identity.sub = "another-subject";
   assert.equal(approve(db, await pending(service)), "conflict");
   assert.equal(db.prepare("SELECT count(*) AS n FROM community_accounts").get().n, 1);
+  provider.settings.group = false;
   await assert.rejects(roundTrip("admin"));
-  provider.identity.sub = "directory-admin";
-  assert.equal(
-    approve(db, await pending(service, "admin"), "admin", ownerOf(db, user.id)),
-    "linked",
-  );
+  provider.settings.group = true;
   const admin = await roundTrip("admin");
   assert.ok(await service.current(admin.headers, "admin"));
   assert.equal(await service.current(admin.headers), null);

@@ -72,7 +72,6 @@ export function accountRoutes({ db, accounts, credits, json, ingress }) {
         sso,
         ...(sso && accounts.adminSdk ? { sdk: true } : {}),
         legacy: route?.kind === "recovery",
-        ...(sso && accounts.providers.admin?.enrollOnly ? { enrollOnly: true } : {}),
       });
     }
     const admin = path.startsWith("/api/admin/");

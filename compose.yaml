@@ -15,7 +15,10 @@ services:
       ADMIN_OIDC_CLIENT_ID: ${ADMIN_OIDC_CLIENT_ID:-}
       ADMIN_OIDC_CLIENT_SECRET_FILE: ${ADMIN_OIDC_CLIENT_SECRET_FILE:-}
       ADMIN_OIDC_CLIENT_SECRET:
+      # Forward old restrictions so upgrading cannot silently broaden access.
+      ADMIN_OIDC_ENROLL_ONLY: ${ADMIN_OIDC_ENROLL_ONLY:-}
       ADMIN_OIDC_SUB: ${ADMIN_OIDC_SUB:-}
+      ADMIN_OIDC_SUB_FILE: ${ADMIN_OIDC_SUB_FILE:-}
       DATABASE_PATH: /data/community.sqlite
       NODE_ENV: production
       HOST: 0.0.0.0

@@ -9,8 +9,6 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
-import { accounts } from "../../server/accounts.mjs";
-import { approve, ownerOf, registerReader } from "../support/community.mjs";
 import { serveCommunity } from "../support/http.mjs";
 import { testIssuer } from "../support/issuer.mjs";
 
@@ -68,12 +66,11 @@ async function gateway(t, host = "127.0.0.1") {
   return { proxy, origin: "http://" + host + ":" + proxy.address().port };
 }
 
-test("V20 · isolated admin production bundle, embedded private SSO, transient failure, revocation, recovery", async (t) => {
+test("V20 · isolated admin production bundle, multi-user embedded SSO, transient failure, revocation, recovery", async (t) => {
   const root = build(t);
   const provider = await testIssuer();
   t.after(provider.close);
   const admin = await gateway(t),
-    enrollment = await gateway(t),
     recovery = await gateway(t),
     frame = await gateway(t, "localhost");
   // The SDK requires a separate hostname. Load a real cross-site document before
@@ -84,9 +81,7 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
       req.headers.host !== url.host ||
       url.origin !== frame.origin ||
       url.pathname !== "/api/v1/frame" ||
-      ![admin, enrollment].some(
-        (site) => url.searchParams.get("redirect_uri") === site.origin + base + "callback",
-      )
+      url.searchParams.get("redirect_uri") !== admin.origin + base + "callback"
     )
       return res.writeHead(404).end();
     if (req.method === "GET")
@@ -105,28 +100,14 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   const proof = random(),
     password = random();
   const env = {
-    ...provider.environment(),
     ...provider.environment("admin"),
     SEER_FRAME_ORIGIN: frame.origin,
     COMMUNITY_ADMIN_ORIGIN: admin.origin,
     COMMUNITY_RECOVERY_ORIGIN: recovery.origin,
     ADMIN_INGRESS_SECRET: proof,
     ADMIN_PASSWORD: password,
-    ADMIN_OIDC_SUB: provider.identity.sub,
   };
   const { db, port, send } = await serveCommunity(t, env, root);
-  const registration = await serveCommunity(
-    t,
-    {
-      ...env,
-      COMMUNITY_ADMIN_ORIGIN: enrollment.origin,
-      ADMIN_OIDC_SUB: "",
-      ADMIN_OIDC_ENROLL_ONLY: "true",
-    },
-    root,
-  );
-  const service = accounts(db, env);
-  const owner = await service.current((await registerReader(db, service)).headers);
   // Neither a direct request nor the password recovery gateway can access SDK routes.
   assert.equal((await send(admin.origin, base + "session")).status, 403);
   assert.equal(
@@ -142,12 +123,12 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
     return resolve;
   };
   const callbacks = [];
-  for (const { proxy } of [admin, enrollment, recovery]) {
+  for (const { proxy } of [admin, recovery]) {
     proxy.on("request", (req, res) => {
       const upstream = request(
         {
           hostname: "127.0.0.1",
-          port: proxy === enrollment.proxy ? registration.port : port,
+          port,
           path: req.url,
           method: req.method,
           headers: { ...req.headers, "x-community-ingress": proof },
@@ -184,9 +165,7 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
     serviceWorkers: "block",
   });
   await context.route("**/*", (route) =>
-    [admin.origin, enrollment.origin, recovery.origin, frame.origin].includes(
-      new URL(route.request().url()).origin,
-    )
+    [admin.origin, recovery.origin, frame.origin].includes(new URL(route.request().url()).origin)
       ? route.continue()
       : route.abort(),
   );
@@ -246,12 +225,12 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
     assert.deepEqual(Object.fromEntries(params), { ...fields, attempt });
     return attempt;
   };
-  const startFrame = async (trigger = sso) => {
+  const startFrame = async () => {
     const endpoint = new URL(page.url()).origin + base;
     const [start, framePage] = await Promise.all([
       page.waitForResponse(endpoint + "login"),
       page.waitForResponse((res) => res.url().startsWith(frame.origin + "/api/v1/frame?")),
-      trigger.click(),
+      sso.click(),
     ]);
     assert.equal(start.status(), 303);
     assert.equal(start.frame().parentFrame(), page.mainFrame());
@@ -306,69 +285,21 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
     inPlace();
     return pickup;
   };
-  const frameResult = async (status, trigger = sso) => {
-    const pickup = await authorize(await startFrame(trigger));
+  const frameResult = async (status) => {
+    const pickup = await authorize(await startFrame());
     assert.equal(pickup.status(), status);
     await iframe.waitFor({ state: "detached" });
     inPlace();
     return pickup.json();
   };
-  const review = async (database) => {
-    const result = await frameResult(403);
-    await phase("review");
-    const { id } = database
-      .prepare(
-        "SELECT id FROM community_identity_reviews WHERE purpose='admin' AND status='pending'",
-      )
-      .get();
-    assert.deepEqual(result, { status: "review", reference: id });
-    assert.equal(await page.locator("code").innerText(), id);
-    assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
-    assert.equal(await button("添加赞助者").count(), 0);
-    assert.equal(
-      (await context.cookies()).some((item) => item.name === "cc_admin"),
-      false,
-    );
-    return id;
-  };
   const fits = async () =>
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.setViewportSize({ width: 375, height: 812 });
-  await visit(enrollment.origin);
-  await page.getByText(/当前仅登记账号/).waitFor();
-  await sso.waitFor();
-  await fits();
-  const reference = await review(registration.db);
-  // A local clipboard stub avoids touching the user's actual clipboard.
-  await page.evaluate(() => {
-    Object.defineProperty(navigator, "clipboard", {
-      value: {
-        writeText: async (text) => {
-          window.copiedReference = text;
-        },
-      },
-    });
-  });
-  await button("复制核验编号").click();
-  await page.getByText(/已复制核验编号/).waitFor();
-  assert.equal(await page.evaluate(() => window.copiedReference), reference);
-  await page.evaluate(() => {
-    navigator.clipboard.writeText = async () => {
-      throw new Error("blocked");
-    };
-  });
-  await button("复制核验编号").click();
-  await page.getByText(/请手动复制/).waitFor();
-  assert.equal(await page.evaluate(() => getSelection().toString()), reference);
-  await button("核验后重新登录").waitFor();
-  assert.equal(registration.db.prepare("SELECT count(*) AS n FROM community_sessions").get().n, 0);
-  await fits();
-
-  await page.setViewportSize({ width: 1440, height: 900 });
   await visit(admin.origin);
   await sso.waitFor();
+  await fits();
   assert.equal(await page.locator("input[type=password]").count(), 0);
-  assert.equal(await page.getByText(/当前仅登记账号/).count(), 0);
+  await page.setViewportSize({ width: 1440, height: 900 });
   const logo = await sso.evaluate(async (button) => {
     const style = getComputedStyle(button, "::before");
     const image = new Image();
@@ -397,10 +328,12 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   await page.evaluate(() => {
     window.hostLoaded = true;
   });
-  // Obtain the pending reference before linking the local account.
-  assert.equal(approve(db, await review(db), "admin", ownerOf(db, owner.id)), "linked");
+  const sessions = () =>
+    db.prepare("SELECT count(*) AS n FROM community_sessions WHERE purpose='admin'").get().n;
+  const hasAdminCookie = async () =>
+    (await context.cookies(admin.origin)).some((item) => item.name === "cc_admin" && item.httpOnly);
   provider.settings.cancel = true;
-  assert.deepEqual(await frameResult(403, button("核验后重新登录")), { error: "access_denied" });
+  assert.deepEqual(await frameResult(403), { error: "access_denied" });
   await phase("denied");
   // Closing the issuer form and a policy refusal both use OAuth access_denied.
   // A cancellation says nothing about the user's permissions.
@@ -410,10 +343,17 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   );
   assert.equal(await sso.isVisible(), true);
   provider.settings.cancel = false;
-  provider.settings.group = false;
-  assert.deepEqual(await frameResult(403), { error: "access_denied" });
-  await phase("denied");
-  provider.settings.group = true;
+  // The issuer denies a missing group membership or TOTP proof.
+  for (const requirement of ["group", "proof"]) {
+    provider.settings[requirement] = false;
+    assert.deepEqual(await frameResult(403), { error: "access_denied" });
+    await phase("denied");
+    assert.equal(sessions(), 0);
+    assert.equal(await hasAdminCookie(), false);
+    assert.equal(await button("添加赞助者").count(), 0);
+    assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
+    provider.settings[requirement] = true;
+  }
   provider.settings.exchangeStatus = 503;
   assert.deepEqual(await frameResult(503), { error: "verification_unavailable" });
   await phase("unavailable");
@@ -421,8 +361,6 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
 
   // Stay on the cross-site document without completing authorization.
   await page.setViewportSize({ width: 375, height: 812 });
-  const sessions = () =>
-    db.prepare("SELECT count(*) AS n FROM community_sessions WHERE purpose='admin'").get().n;
   const pending = await startFrame();
   await fits();
   assert.ok(
@@ -506,8 +444,6 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   await phase("denied");
   assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
   provider.settings.check = null;
-  // The SDK can cancel until it consumes /complete. Let Chromium accept the
-  // session cookie, but delay the response body across cancellation and retry.
   const sessionUrl = admin.origin + base + "session";
   const loginResponses = (from) =>
     responses
@@ -520,8 +456,45 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
     [base + "complete", 200],
     [base + "session", 200],
   ];
-  const hasAdminCookie = async () =>
-    (await context.cookies(admin.origin)).some((item) => item.name === "cc_admin" && item.httpOnly);
+  const loginToList = async () => {
+    const from = responses.length;
+    const [pickup, session] = await Promise.all([
+      frameResult(200),
+      page.waitForResponse(sessionUrl),
+    ]);
+    assert.equal(pickup.status, "authenticated");
+    assert.equal(pickup.user.displayName, "社区管理员");
+    assert.ok(typeof pickup.user.id === "string" && pickup.user.id.length > 0);
+    assert.notEqual(pickup.user.id, provider.identity.sub);
+    assert.deepEqual(await session.json(), pickup);
+    await button("添加赞助者").waitFor();
+    assert.deepEqual(loginResponses(from), [...throughSession, ["/api/entries", 200]]);
+    inPlace();
+    return pickup;
+  };
+  const signOut = async () => {
+    const [logout] = await Promise.all([
+      page.waitForResponse(admin.origin + base + "logout"),
+      button("退出").click(),
+    ]);
+    assert.equal(logout.status(), 204);
+    await sso.waitFor();
+    assert.equal(await hasAdminCookie(), false);
+    assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
+    inPlace();
+  };
+
+  // Two new subjects with the same email each reach the list on their first login.
+  provider.identity.sub = "first-admin";
+  const firstAdmin = await loginToList();
+  await signOut();
+  provider.identity.sub = "second-admin";
+  const secondAdmin = await loginToList();
+  assert.notEqual(secondAdmin.user.id, firstAdmin.user.id);
+  await signOut();
+
+  // The SDK can cancel until it consumes /complete. Let Chromium accept the
+  // session cookie, but delay the response body across cancellation and retry.
   const releaseFirst = delayNextBody("complete");
   const first = await startFrame();
   const firstPickup = await authorize(first);
@@ -555,8 +528,7 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   assert.equal(await button("添加赞助者").count(), 0);
   assert.deepEqual(loginResponses(beforeConfirmation), throughSession);
   releaseSession();
-  assert.equal(success.status, "authenticated");
-  assert.equal(success.user.id, owner.public_id);
+  assert.deepEqual(success, secondAdmin);
   assert.equal(confirmed.status(), 200);
   assert.equal(confirmed.request().method(), "GET");
   assert.equal(confirmed.frame(), page.mainFrame());
@@ -642,15 +614,7 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   await fits();
   // A plain session refresh could accept a different account. Require a new
   // embedded attempt and a matching confirmation before reading entries again.
-  const restart = responses.length;
-  const [newPickup, newSession] = await Promise.all([
-    frameResult(200),
-    page.waitForResponse(sessionUrl),
-  ]);
-  assert.deepEqual(newPickup, success);
-  assert.deepEqual(await newSession.json(), newPickup);
-  await button("退出").waitFor();
-  assert.deepEqual(loginResponses(restart), [...throughSession, ["/api/entries", 200]]);
+  assert.deepEqual(await loginToList(), success);
   await page.clock.resume();
   assert.equal(await page.evaluate(() => window.hostLoaded), true);
   inPlace();
@@ -660,14 +624,8 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   assert.equal(removed.status(), 200);
   await page.getByText("没有找到记录").waitFor();
   assert.equal(db.prepare("SELECT count(*) AS n FROM entries").get().n, 0);
-  const [logout] = await Promise.all([
-    page.waitForResponse(admin.origin + base + "logout"),
-    button("退出").click(),
-  ]);
-  assert.equal(logout.status(), 204);
-  await sso.waitFor();
-  assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
-  inPlace();
+  await signOut();
+
   await visit(recovery.origin);
   await page.getByLabel("管理员恢复密码").waitFor();
   assert.equal(await sso.count(), 0);

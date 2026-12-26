@@ -69,7 +69,6 @@ type LoginOptions = {
   sso: boolean;
   sdk?: boolean;
   legacy: boolean;
-  enrollOnly?: boolean;
 };
 
 class SessionExpired extends Error {}
@@ -169,8 +168,7 @@ function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
     setRevoked(false);
   }
   const owner = interrupted ? lastAccount : account;
-  const denied = revoked || (loginOptions.enrollOnly && owner !== undefined);
-  if (owner && !denied)
+  if (owner && !revoked)
     return (
       <Admin
         key={owner}
@@ -183,7 +181,7 @@ function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
   if (session.status === "loading" && session.phase === "idle") return <Loading />;
   return (
     <LoginCard loginOptions={loginOptions}>
-      <CommunityLogin phase={denied ? "denied" : session.phase} reference={session.reference} />
+      <CommunityLogin phase={revoked ? "denied" : session.phase} />
     </LoginCard>
   );
 }
@@ -208,11 +206,6 @@ function LoginCard({
             <CardTitle>
               <h1 className="text-xl font-semibold">社区名单管理</h1>
             </CardTitle>
-            <CardDescription>
-              {loginOptions.enrollOnly
-                ? "当前仅登记账号。登录后可获取核验编号，暂不能管理名单。"
-                : "请使用已获管理员权限的 SEER 账号登录。"}
-            </CardDescription>
           </CardHeader>
         ) : (
           <CardHeader>

@@ -20,7 +20,7 @@ const { consumeNotices } = await import(process.env.COMMUNITY_ROOT + "/server/ac
 const { AccessUnavailable, serviceAccess, configureProviders } = await import(
   process.env.COMMUNITY_ROOT + "/server/authority-access.mjs"
 );
-const { approve, ownerOf, startLogin, finishLogin } = await import(
+const { approve, startLogin, finishLogin } = await import(
   process.env.COMMUNITY_ROOT + "/tests/support/community.mjs"
 );
 const random = () => randomBytes(32).toString("hex");
@@ -62,7 +62,6 @@ try {
     SEER_SERVICE_ORIGIN: serviceOrigin,
     COMMUNITY_ADMIN_ORIGIN: admin,
     COMMUNITY_SITE_ORIGIN: reader,
-    ADMIN_OIDC_ENROLL_ONLY: "true",
   };
   for (const purpose of ["reader", "admin"]) {
     const app = "chemistry-" + purpose;
@@ -177,7 +176,7 @@ try {
   const publicRequest = (req) =>
     fetch(req, { redirect: "manual", signal: AbortSignal.timeout(8000) });
   const browsers = { reader: agent(origin, publicRequest), admin: agent(origin, gateway.browser) };
-  let application = accounts(db, env);
+  const application = accounts(db, env);
   let lastStep = 0;
   async function run(purpose, enroll) {
     const browser = browsers[purpose];
@@ -222,20 +221,21 @@ try {
       return error.reference;
     }
   }
-  const claim = await run("admin", true);
-  requireResult(db.prepare("SELECT COUNT(*) AS n FROM community_sessions").get().n === 0);
-  const subject = db
-    .prepare("SELECT subject FROM community_identity_reviews WHERE id=?")
-    .get(claim).subject;
+  const first = await run("admin", false);
+  const firstManager = await application.current(first, "admin");
+  requireResult(firstManager?.id);
+  await application.logout(first, "admin");
+  requireResult(!(await application.current(first, "admin")));
+  const adminSession = await run("admin", false);
+  requireResult(db.prepare("SELECT COUNT(*) AS n FROM community_identity_reviews").get().n === 0);
+  requireResult(db.prepare("SELECT COUNT(*) AS n FROM community_accounts").get().n === 0);
   const readerRef = await run("reader", true);
   requireResult(approve(db, readerRef) === "new");
   const readerSession = await run("reader", false);
   const user = await application.current(readerSession);
-  requireResult(user?.id && approve(db, claim, "admin", ownerOf(db, user.id)) === "linked");
-  application = accounts(db, { ...env, ADMIN_OIDC_ENROLL_ONLY: "false", ADMIN_OIDC_SUB: subject });
-  const adminSession = await run("admin", false);
   stage = "access";
-  requireResult((await application.current(adminSession, "admin"))?.id === user.id);
+  const manager = await application.current(adminSession, "admin");
+  requireResult(user?.id && manager?.id === firstManager.id && manager.id !== user.id);
   requireResult(!(await application.current(readerSession, "admin")));
   await center.setMembership(person.id, group, false);
   requireResult(!(await application.current(adminSession, "admin")));

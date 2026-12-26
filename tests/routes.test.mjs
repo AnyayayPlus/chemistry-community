@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { ingress } from "../server/ingress.mjs";
-import { approve, ownerOf } from "./support/community.mjs";
+import { approve } from "./support/community.mjs";
 import { serveCommunity } from "./support/http.mjs";
 import { testIssuer } from "./support/issuer.mjs";
 
@@ -135,9 +135,8 @@ test("V20 · public and forged forwarding headers cannot reach private admin, in
     ).status,
     200,
   );
-  issuer.identity.sub = env.ADMIN_OIDC_SUB;
-  const owner = ownerOf(db, db.prepare("SELECT id FROM community_accounts").get().id);
-  assert.equal(approve(db, receipt(await login(admin)), "admin", owner), "linked");
+  const readerId = db.prepare("SELECT id FROM community_accounts").get().id;
+  issuer.identity.sub = "admitted-admin";
   const adminLogin = await login(admin);
   assert.equal(adminLogin.status, 303);
   const management = { ...privateHeaders, cookie: pair(adminLogin) };
@@ -176,7 +175,7 @@ test("V20 · public and forged forwarding headers cannot reach private admin, in
       headers: { ...readerHeaders, authorization: "Bearer " + internal },
     });
   const identity = JSON.parse((await identify()).text);
-  assert.equal(identity.accountId, owner.accountId);
+  assert.equal(identity.accountId, readerId);
   assert.ok(identity.email.endsWith("@submission.invalid"));
   issuer.settings.check = (send) => send({}, 403);
   const refused = await send(editor, "/api/internal/editor-contributions", {
@@ -192,7 +191,7 @@ test("V20 · public and forged forwarding headers cannot reach private admin, in
   issuer.settings.check = null;
   issuer.settings.releaseFail = true;
   for (const [site, subject, path, status] of [
-    [admin, env.ADMIN_OIDC_SUB, "/api/logout", 200],
+    [admin, "admitted-admin", "/api/logout", 200],
     [reader, "local-reader", "/api/account/logout", 303],
   ]) {
     issuer.identity.sub = subject;

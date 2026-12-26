@@ -91,6 +91,7 @@ export function accountTables(db) {
       access_id: "TEXT",
       last_active: "INTEGER",
       login_attempt: "TEXT",
+      admin_subject: "TEXT",
       check_no: "INTEGER NOT NULL DEFAULT 0",
       failed_check: "INTEGER NOT NULL DEFAULT 0",
     });
@@ -105,11 +106,16 @@ export function accountTables(db) {
       CREATE TRIGGER IF NOT EXISTS community_session_revoked BEFORE INSERT ON community_sessions
       WHEN EXISTS (SELECT 1 FROM community_revocations WHERE purpose=NEW.purpose AND access_id=NEW.access_id)
       BEGIN SELECT RAISE(ABORT,'Revoked admission'); END;
-      CREATE TRIGGER IF NOT EXISTS community_session_binding BEFORE INSERT ON community_sessions
-      WHEN NOT EXISTS (SELECT 1 FROM community_identity_links l JOIN community_accounts a ON a.id=l.account_id
+      DROP TRIGGER IF EXISTS community_session_binding;
+      CREATE TRIGGER IF NOT EXISTS community_session_binding_v2 BEFORE INSERT ON community_sessions
+      WHEN CASE WHEN NEW.admin_subject IS NOT NULL THEN
+        NEW.purpose<>'admin' OR length(NEW.admin_subject) NOT BETWEEN 1 AND 255
+        OR NEW.identity_link_id IS NOT NULL OR NEW.access_id IS NULL OR NEW.access_id=''
+        OR NEW.provider_version IS NULL OR NEW.last_active IS NULL
+      ELSE NOT EXISTS (SELECT 1 FROM community_identity_links l JOIN community_accounts a ON a.id=l.account_id
         WHERE l.id=NEW.identity_link_id AND l.account_id=NEW.account_id AND l.purpose=NEW.purpose
         AND l.status='active' AND a.disabled=0
-        AND ((l.source='authority')=(NEW.access_id IS NOT NULL)))
+        AND ((l.source='authority')=(NEW.access_id IS NOT NULL))) END
       BEGIN SELECT RAISE(ABORT,'Invalid community session binding'); END;
       CREATE TABLE IF NOT EXISTS community_submission_checks (
         id TEXT PRIMARY KEY, digest TEXT NOT NULL REFERENCES community_sessions(digest) ON DELETE CASCADE,
@@ -185,7 +191,7 @@ function insertLink(db, accountId, target, source, refs, now) {
 export function resolveLogin(db, settings, subject, email, now) {
   const { purpose, issuer, clientId, mode } = settings;
   const existing = findLink(db, purpose, issuer, subject);
-  if (existing && !settings.enrollOnly) {
+  if (existing) {
     if (existing.status !== "active" || existing.source !== mode) return {};
     const owner = db
       .prepare("SELECT disabled FROM community_accounts WHERE id=?")
@@ -199,7 +205,7 @@ export function resolveLogin(db, settings, subject, email, now) {
     }
     return { link: existing };
   }
-  if (mode === "legacy") return {};
+  if (mode === "legacy" || purpose !== "reader") return {};
 
   const key = emailKey(email);
   const review = db
@@ -215,7 +221,7 @@ export function resolveLogin(db, settings, subject, email, now) {
     RETURNING *`)
     .get(randomUUID(), purpose, issuer, subject, clientId, key, now);
 
-  if (purpose !== "reader" || review.status !== "new") return { reviewId: review.id };
+  if (review.status !== "new") return { reviewId: review.id };
   if (knownEmail(db, key)) {
     db.prepare("UPDATE community_identity_reviews SET status='conflict' WHERE id=?").run(review.id);
     return { reviewId: review.id };
@@ -259,6 +265,7 @@ export function reviewIdentity(db, input, now = Date.now()) {
   if (
     ![operator, batch, evidence].every(validRef) ||
     !["reader", "admin"].includes(purpose) ||
+    (purpose === "admin" && action !== "legacy") ||
     !["legacy", "link", "new-reader"].includes(action)
   )
     throw new Error("Invalid review");

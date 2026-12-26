@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { adminAuth } from "./admin-auth.mjs";
+import { adminAuth, adminId } from "./admin-auth.mjs";
 import * as oidc from "openid-client";
 import {
   accountTables,
@@ -105,7 +105,7 @@ async function redeem(settings, query, flow) {
     claims.aud !== settings.clientId ||
     (claims.azp !== undefined && claims.azp !== settings.clientId) ||
     (settings.mode === "authority" && (typeof claims.sid !== "string" || !claims.sid)) ||
-    (settings.purpose === "admin" && !settings.enrollOnly && claims.sub !== settings.adminSubject)
+    (settings.purpose === "admin" && claims.sub !== settings.adminSubject)
   )
     throw new LoginDenied("Account denied");
   const info = await oidc.fetchUserInfo(config, tokens.access_token, claims.sub);
@@ -156,13 +156,28 @@ export function activateAccounts(db, providers) {
     JOIN community_identity_links l ON l.id=s.identity_link_id AND l.account_id=s.account_id AND l.purpose=s.purpose
     JOIN community_providers p ON p.purpose=s.purpose AND p.version=s.provider_version
     WHERE s.digest=? AND s.purpose=? AND s.provider_version=? AND s.expires>?
-    AND a.disabled=0 AND l.status='active' AND l.issuer=? AND l.source=?
+    AND s.admin_subject IS NULL AND a.disabled=0 AND l.status='active' AND l.issuer=? AND l.source=?
     AND ((l.source='authority')=(s.access_id IS NOT NULL))
     AND (s.purpose='reader' OR (l.subject=? AND s.last_active>?))`);
 
+  // Authority admin sessions are independent of community_accounts. The selected
+  // provider version pins the issuer and client, even across a deployment.
+  const selectAdmin = db.prepare(`SELECT s.account_id AS id,s.account_id AS public_id,
+    s.admin_subject,s.access_id,s.failed_check,s.login_attempt,s.expires
+    FROM community_sessions s JOIN community_providers p
+      ON p.purpose=s.purpose AND p.version=s.provider_version
+    WHERE s.digest=? AND s.purpose='admin' AND s.provider_version=? AND s.expires>?
+      AND s.last_active>? AND s.admin_subject IS NOT NULL
+      AND s.access_id IS NOT NULL AND s.identity_link_id IS NULL`);
+
   function readLocal(digest, purpose) {
     const settings = providers[purpose];
-    if (!settings || !digest || settings.enrollOnly) return null;
+    if (!settings || !digest) return null;
+    if (purpose === "admin" && settings.mode === "authority") {
+      const now = Date.now();
+      const row = selectAdmin.get(digest, settings.version, now, now - 30 * minute);
+      return row && row.id === adminId(settings, row.admin_subject) ? row : null;
+    }
     return selectSession.get(
       digest,
       purpose,
@@ -400,7 +415,7 @@ export function activateAccounts(db, providers) {
           identity.email,
           now,
         );
-        if (!link || settings.enrollOnly) return { reviewId };
+        if (!link) return { reviewId };
         const previous = removeSession(headers, purpose);
         db.prepare(`INSERT INTO community_sessions
           (digest,account_id,purpose,expires,identity_link_id,provider_version,access_id,last_active)
