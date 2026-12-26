@@ -57,7 +57,7 @@ function build(t) {
   return root;
 }
 
-async function gateway(t) {
+async function gateway(t, host = "127.0.0.1") {
   const proxy = createServer();
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
@@ -65,21 +65,49 @@ async function gateway(t) {
     proxy.closeAllConnections();
     proxy.close();
   });
-  return { proxy, origin: "http://127.0.0.1:" + proxy.address().port };
+  return { proxy, origin: "http://" + host + ":" + proxy.address().port };
 }
 
-test("V20 · isolated admin production bundle, private SSO, transient failure, revocation, recovery", async (t) => {
+test("V20 · isolated admin production bundle, embedded private SSO, transient failure, revocation, recovery", async (t) => {
   const root = build(t);
   const provider = await testIssuer();
   t.after(provider.close);
   const admin = await gateway(t),
     enrollment = await gateway(t),
-    recovery = await gateway(t);
+    recovery = await gateway(t),
+    frame = await gateway(t, "localhost");
+  // The SDK requires a separate hostname. Load a real cross-site document before
+  // returning to the host, so Chromium applies its iframe and SameSite rules.
+  frame.proxy.on("request", (req, res) => {
+    const url = new URL(req.url, frame.origin);
+    if (
+      req.headers.host !== url.host ||
+      url.origin !== frame.origin ||
+      url.pathname !== "/api/v1/frame" ||
+      ![admin, enrollment].some(
+        (site) => url.searchParams.get("redirect_uri") === site.origin + base + "callback",
+      )
+    )
+      return res.writeHead(404).end();
+    if (req.method === "GET")
+      return res
+        .writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        .end('<form method="post"><button>继续登录</button></form>');
+    if (req.method !== "POST") return res.writeHead(405).end();
+    // Only the fixture sees the issuer. Never forward the host's cookies or ingress proof.
+    const upstream = request(provider.issuer + "/oauth2/authorize" + url.search, (result) => {
+      res.writeHead(result.statusCode, result.headers);
+      result.pipe(res);
+    });
+    upstream.on("error", () => res.writeHead(502).end());
+    upstream.end();
+  });
   const proof = random(),
     password = random();
   const env = {
     ...provider.environment(),
     ...provider.environment("admin"),
+    SEER_FRAME_ORIGIN: frame.origin,
     COMMUNITY_ADMIN_ORIGIN: admin.origin,
     COMMUNITY_RECOVERY_ORIGIN: recovery.origin,
     ADMIN_INGRESS_SECRET: proof,
@@ -106,6 +134,14 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
       .status,
     403,
   );
+  // Deliver genuine headers (including cookies) while the SDK waits for JSON.
+  let held;
+  const delayNextBody = (route) => {
+    const { promise, resolve } = Promise.withResolvers();
+    held = { path: base + route, promise };
+    return resolve;
+  };
+  const callbacks = [];
   for (const { proxy } of [admin, enrollment, recovery]) {
     proxy.on("request", (req, res) => {
       const upstream = request(
@@ -116,8 +152,23 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
           method: req.method,
           headers: { ...req.headers, "x-community-ingress": proof },
         },
-        (result) => {
+        async (result) => {
+          if (req.url.startsWith(base + "callback?"))
+            callbacks.push({
+              site: req.headers["sec-fetch-site"],
+              dest: req.headers["sec-fetch-dest"],
+              bound: /\.login=/.test(req.headers.cookie ?? ""),
+              status: result.statusCode,
+              policy: result.headers["content-security-policy"],
+              framing: result.headers["x-frame-options"],
+            });
           res.writeHead(result.statusCode, result.headers);
+          if (req.url === held?.path && result.statusCode === 200) {
+            const { promise } = held;
+            held = undefined;
+            res.flushHeaders();
+            await promise;
+          }
           result.pipe(res);
         },
       );
@@ -125,7 +176,7 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
     });
   }
   const browser = await chromium.launch({
-    args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+    args: ["--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
   });
   t.after(() => browser.close());
   const context = await browser.newContext({
@@ -133,13 +184,29 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
     serviceWorkers: "block",
   });
   await context.route("**/*", (route) =>
-    [admin.origin, enrollment.origin, recovery.origin, provider.origin].includes(
+    [admin.origin, enrollment.origin, recovery.origin, frame.origin].includes(
       new URL(route.request().url()).origin,
     )
       ? route.continue()
       : route.abort(),
   );
   const page = await context.newPage();
+  // Freeze the SDK's polling timer. A normal pickup must be triggered by the
+  // genuine callback message, even on a slow CI runner.
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.addInitScript(() => {
+    if (window !== top) return;
+    window.addEventListener("message", (event) => {
+      if (
+        event.isTrusted &&
+        event.origin === location.origin &&
+        event.source === document.querySelector("iframe.seer-frame")?.contentWindow &&
+        event.data?.type === "seer:ready"
+      )
+        window.seerReady = event.data;
+    });
+  });
   let extraPages = 0;
   context.on("page", () => extraPages++);
   const navigations = [];
@@ -164,46 +231,84 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   const button = (name) => page.getByRole("button", { name, exact: true });
   const sso = button("使用 SEER 登录");
   const phase = (name) => page.locator(`[data-phase="${name}"]`).waitFor();
-  const iframe = page.locator('iframe[title="SEER 登录"]');
+  const iframe = page.locator("iframe.seer-frame");
+  const allow = iframe.contentFrame().getByRole("button", { name: "继续登录" });
   const attempts = new Set();
-  const attemptOf = (response) => {
+  const attemptOf = (response, fields = {}) => {
     const req = response.request();
     assert.equal(req.method(), "POST");
     assert.equal(req.headers().origin, new URL(page.url()).origin);
     assert.match(req.headers()["content-type"], /^application\/x-www-form-urlencoded(?:;|$)/);
-    assert.match(req.postData(), /^attempt=[a-f0-9]{32}$/);
-    return new URLSearchParams(req.postData()).get("attempt");
+    const params = new URLSearchParams(req.postData());
+    const attempt = params.get("attempt");
+    assert.match(attempt, /^[a-f0-9]{32}$/);
+    assert.equal(params.size, Object.keys(fields).length + 1);
+    assert.deepEqual(Object.fromEntries(params), { ...fields, attempt });
+    return attempt;
   };
   const startFrame = async (trigger = sso) => {
     const endpoint = new URL(page.url()).origin + base;
-    const [start] = await Promise.all([page.waitForResponse(endpoint + "frame"), trigger.click()]);
+    const [start, framePage] = await Promise.all([
+      page.waitForResponse(endpoint + "login"),
+      page.waitForResponse((res) => res.url().startsWith(frame.origin + "/api/v1/frame?")),
+      trigger.click(),
+    ]);
     assert.equal(start.status(), 303);
-    assert.notEqual(start.frame(), page.mainFrame());
+    assert.equal(start.frame().parentFrame(), page.mainFrame());
+    assert.equal(framePage.status(), 200);
+    assert.equal(framePage.frame(), start.frame());
     const target = new URL(start.headers().location);
-    assert.equal(target.origin + target.pathname, provider.issuer + "/oauth2/authorize");
-    const id = attemptOf(start);
+    assert.equal(target.origin + target.pathname, frame.origin + "/api/v1/frame");
+    assert.equal(target.searchParams.get("redirect_uri"), endpoint + "callback");
+    assert.match(target.searchParams.get("state"), /^frame\.[\w-]{43}$/);
+    const id = attemptOf(start, { returnTo: "/", mode: "embedded" });
+    assert.ok(!target.href.includes(id));
     assert.equal(attempts.has(id), false);
     attempts.add(id);
+    await allow.waitFor();
+    await phase("waiting");
+    assert.ok(framePage.frame().url() === target.href);
+    assert.ok(await iframe.evaluate((element) => element.contentDocument === null));
+    assert.equal(await page.getByRole("dialog").count(), 0);
     inPlace();
     return id;
   };
-  const frameResult = async (status, trigger = sso) => {
+  const authorize = async (id) => {
     const endpoint = new URL(page.url()).origin + base;
-    const [callback, pickup, id] = await Promise.all([
-      page.waitForResponse((res) => {
-        const url = new URL(res.url());
-        return url.origin + url.pathname === endpoint + "callback";
-      }),
+    const before = callbacks.length;
+    const [pickup] = await Promise.all([
       page.waitForResponse(endpoint + "complete"),
-      startFrame(trigger),
+      allow.click(),
     ]);
-    assert.equal(callback.status(), 200);
-    assert.notEqual(callback.frame(), page.mainFrame());
-    assert.match(callback.headers()["content-security-policy"], /frame-ancestors 'self'/);
-    assert.doesNotMatch(await callback.text(), /<script/i);
-    assert.equal(pickup.status(), status);
+    // Cross-site return lacks the Lax proof. The SDK navigates once more from
+    // the host's own callback document before it can notify the parent.
+    const chain = callbacks.slice(before);
+    assert.deepEqual(
+      chain.map(({ site, bound }) => [site, bound]),
+      [
+        ["cross-site", false],
+        ["same-origin", true],
+      ],
+    );
+    for (const callback of chain) {
+      assert.equal(callback.dest, "iframe");
+      assert.equal(callback.status, 200);
+      assert.equal(callback.framing, "SAMEORIGIN");
+      assert.match(callback.policy, /frame-ancestors 'self'/);
+      assert.match(callback.policy, /script-src 'nonce-/);
+    }
+    assert.deepEqual(await page.evaluate(() => window.seerReady), {
+      type: "seer:ready",
+      attempt: id,
+    });
     assert.equal(attemptOf(pickup), id);
     assert.equal(pickup.frame(), page.mainFrame());
+    inPlace();
+    return pickup;
+  };
+  const frameResult = async (status, trigger = sso) => {
+    const pickup = await authorize(await startFrame(trigger));
+    assert.equal(pickup.status(), status);
     await iframe.waitFor({ state: "detached" });
     inPlace();
     return pickup.json();
@@ -307,68 +412,69 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   await phase("unavailable");
   provider.settings.exchangeStatus = undefined;
 
-  // Hold a real cross-origin authorization page. Only the callback can start pickup.
-  provider.settings.holdAuthorization = true;
+  // Stay on the cross-site document without completing authorization.
   await page.setViewportSize({ width: 375, height: 812 });
-  const held = page.frameLocator('iframe[title="SEER 登录"]').getByText("SEER");
-  const flows = () => db.prepare("SELECT count(*) AS n FROM community_sdk_logins").get().n;
+  const sessions = () =>
+    db.prepare("SELECT count(*) AS n FROM community_sessions WHERE purpose='admin'").get().n;
   const pending = await startFrame();
-  await held.waitFor();
   await fits();
   assert.ok(
     await iframe.evaluate((element) => element.offsetWidth === element.parentElement.clientWidth),
   );
-  assert.equal(await iframe.getAttribute("sandbox"), "allow-scripts allow-forms allow-same-origin");
-  assert.equal(
-    await iframe.getAttribute("name"),
-    await page.locator("form").getAttribute("target"),
-  );
-  assert.ok(!(await iframe.getAttribute("name")).includes(pending));
-  assert.equal(flows(), 1);
+  assert.equal(await iframe.getAttribute("title"), "使用 SEER 登录");
+  assert.equal(await iframe.getAttribute("allow"), "publickey-credentials-get");
+  assert.ok(!(await iframe.evaluate((element) => element.name)).includes(pending));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM community_sdk_logins").get().n, 1);
   const before = responses.length;
-  const resize = (
-    height,
-    source = true,
-    origin = "https://id-embed.seeridia.link",
-    type = "seer.frame",
-  ) =>
-    iframe.evaluate(
-      (element, args) => {
-        window.dispatchEvent(
-          new MessageEvent("message", {
-            source: args.source ? element.contentWindow : window,
-            origin: args.origin,
-            data: { type: args.type, height: args.height },
-          }),
-        );
-      },
-      { height, source, origin, type },
-    );
-  await resize(180);
-  await page.waitForFunction(() => document.querySelector("iframe").offsetHeight === 180);
-  await resize(179);
-  await resize(461);
-  await resize("320");
-  await resize(320, false);
-  await resize(320, true, provider.origin);
-  await resize(320, true, undefined, "authenticated");
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await held.waitFor();
-  assert.equal(await iframe.evaluate((element) => element.offsetHeight), 180);
-  await resize(460);
-  await page.waitForFunction(() => document.querySelector("iframe").offsetHeight === 460);
+  const height = await iframe.evaluate((element, attempt) => {
+    const frame = element.contentWindow;
+    const ready = { type: "seer:ready", attempt };
+    const send = (source, origin, data) =>
+      window.dispatchEvent(new MessageEvent("message", { source, origin, data }));
+    const height = element.offsetHeight;
+    send(window, location.origin, ready);
+    send(frame, "https://other.test", ready);
+    send(frame, location.origin, { ...ready, attempt: "0".repeat(32) });
+    send(frame, location.origin, { ...ready, type: "authenticated" });
+    send(frame, "https://id-embed.seeridia.link", { type: "seer.frame", height: 180 });
+    document.dispatchEvent(new Event("visibilitychange"));
+    return height;
+  }, pending);
+  await allow.waitFor();
+  assert.ok(height > 0 && height <= 812);
+  assert.equal(await iframe.evaluate((element) => element.offsetHeight), height);
   assert.deepEqual(responses.slice(before), []);
+  // The SDK can poll while waiting, but a poll never grants access.
+  const [poll] = await Promise.all([
+    page.waitForResponse(admin.origin + base + "complete"),
+    page.clock.fastForward(1_001),
+  ]);
+  assert.equal(attemptOf(poll), pending);
+  assert.equal(poll.status(), 202);
+  assert.deepEqual(await poll.json(), { status: "pending" });
+  await phase("waiting");
+  assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
+  const checkCancellation = async (response, id, phaseName = "cancelled") => {
+    assert.equal(response.status(), 204);
+    assert.equal(attemptOf(response), id);
+    await phase(phaseName);
+    assert.equal(await iframe.count(), 0);
+    assert.equal(sessions(), 0);
+    // The SDK retains a cancellation receipt until expiry. A late pickup
+    // must see the cancellation and cannot turn it into a session.
+    const late = await context.request.post(admin.origin + base + "complete", {
+      headers: { origin: admin.origin },
+      form: { attempt: id },
+    });
+    assert.equal(late.status(), 409);
+    assert.deepEqual(await late.json(), { error: "cancelled" });
+  };
   const [cancelled] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
     button("取消登录").click(),
   ]);
-  assert.equal(cancelled.status(), 204);
-  assert.equal(attemptOf(cancelled), pending);
-  await phase("cancelled");
-  assert.equal(await iframe.count(), 0);
-  assert.equal(flows(), 0);
+  await checkCancellation(cancelled, pending);
   const leaving = await startFrame();
-  await held.waitFor();
   const beforeLeave = responses.length;
   const [discarded] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
@@ -377,63 +483,78 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
       window.dispatchEvent(new PageTransitionEvent("pagehide"));
     }),
   ]);
-  assert.equal(attemptOf(discarded), leaving);
-  await phase("cancelled");
+  await checkCancellation(discarded, leaving);
   assert.deepEqual(responses.slice(beforeLeave), [[base + "cancel", 204]]);
-  assert.equal(flows(), 0);
-  await page.clock.install();
   const retry = await startFrame();
-  await held.waitFor();
   const [expired] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
     page.clock.fastForward(180_001),
   ]);
-  assert.equal(attemptOf(expired), retry);
-  await phase("expired");
-  assert.equal(flows(), 0);
+  await checkCancellation(expired, retry, "expired");
   inPlace();
   await page.setViewportSize({ width: 1440, height: 900 });
-  provider.settings.holdAuthorization = false;
   // A successful exchange is insufficient if the grant is denied at pickup.
   provider.settings.check = (send) => send({}, 403);
   assert.deepEqual(await frameResult(403), { error: "access_denied" });
   await phase("denied");
   assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
   provider.settings.check = null;
-  // Hold the SDK read across cancellation and a second pickup. Even for the same
-  // user, the first confirmation must not admit the second attempt.
+  // The SDK can cancel until it consumes /complete. Let Chromium accept the
+  // session cookie, but delay the response body across cancellation and retry.
   const sessionUrl = admin.origin + base + "session";
-  const delayed = Promise.withResolvers();
-  await page.route(sessionUrl, (route) => delayed.resolve(route), { times: 1 });
-  const [firstPickup] = await Promise.all([frameResult(200), page.waitForRequest(sessionUrl)]);
-  await phase("checking");
-  const pendingRead = await delayed.promise;
-  const firstSession = await pendingRead.fetch();
-  assert.deepEqual(await firstSession.json(), firstPickup);
+  const loginResponses = (from) =>
+    responses
+      .slice(from)
+      .filter(([path]) =>
+        [base + "login", base + "complete", base + "session", "/api/entries"].includes(path),
+      );
+  const throughSession = [
+    [base + "login", 303],
+    [base + "complete", 200],
+    [base + "session", 200],
+  ];
+  const hasAdminCookie = async () =>
+    (await context.cookies(admin.origin)).some((item) => item.name === "cc_admin" && item.httpOnly);
+  const releaseFirst = delayNextBody("complete");
+  const first = await startFrame();
+  const firstPickup = await authorize(first);
+  assert.equal(firstPickup.status(), 200);
+  assert.equal(sessions(), 1);
+  assert.ok(await hasAdminCookie());
   const [abandoned] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
     button("取消登录").click(),
   ]);
   assert.equal(abandoned.status(), 204);
+  assert.equal(attemptOf(abandoned), first);
   await phase("cancelled");
+  assert.equal(sessions(), 0);
+  assert.equal(await hasAdminCookie(), false);
   assert.equal(await page.evaluate(async () => (await fetch("/api/entries")).status), 401);
   const checks = provider.settings.checks;
-  const success = await frameResult(200);
+  const releaseSession = delayNextBody("session");
+  const beforeConfirmation = responses.length;
+  const [success, confirmed] = await Promise.all([
+    frameResult(200),
+    page.waitForResponse(sessionUrl),
+  ]);
+  await phase("checking");
+  // The first, cancelled result names the same user. It must neither admit
+  // the editor nor bypass the second attempt's independent session check.
+  releaseFirst();
+  assert.deepEqual(await firstPickup.json(), success);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await phase("checking");
   assert.equal(await button("添加赞助者").count(), 0);
-  const [confirmed] = await Promise.all([
-    page.waitForResponse(
-      (response) => response.url() === sessionUrl && response.request() !== pendingRead.request(),
-    ),
-    pendingRead.fulfill({ response: firstSession }),
-  ]);
+  assert.deepEqual(loginResponses(beforeConfirmation), throughSession);
+  releaseSession();
   assert.equal(success.status, "authenticated");
   assert.equal(success.user.id, owner.public_id);
   assert.equal(confirmed.status(), 200);
+  assert.equal(confirmed.request().method(), "GET");
+  assert.equal(confirmed.frame(), page.mainFrame());
   assert.deepEqual(await confirmed.json(), success);
-  assert.ok(
-    (await context.cookies(admin.origin)).some((item) => item.name === "cc_admin" && item.httpOnly),
-  );
+  assert.ok(await hasAdminCookie());
   await button("添加赞助者")
     .click()
     .catch(() => {
@@ -476,9 +597,17 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   assert.equal(updated.request().method(), "PUT");
   assert.equal(updated.status(), 200);
   await page.getByText("已更新", { exact: true }).waitFor();
+  // A successful background check may still be in flight when access is revoked.
+  const releaseStale = delayNextBody("session");
+  const [stale] = await Promise.all([
+    page.waitForResponse(sessionUrl),
+    page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
+  ]);
+  assert.equal(stale.status(), 200);
   provider.settings.group = false;
   await button("导出数据").click();
   await sso.waitFor();
+  assert.equal(sessions(), 0);
   assert.equal(await page.getByText("已更新", { exact: true }).count(), 0);
   assert.equal(db.prepare("SELECT name FROM entries WHERE id=?").get(id).name, "已更新");
   provider.settings.group = true;
@@ -495,15 +624,27 @@ test("V20 · isolated admin production bundle, private SSO, transient failure, r
   const beforeRetry = responses.length;
   assert.deepEqual(await frameResult(200), success);
   await phase("unconfirmed");
+  releaseStale();
+  assert.deepEqual(await stale.json(), success);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await phase("unconfirmed");
   assert.equal(await button("退出").count(), 0);
-  assert.equal(
-    responses.slice(beforeRetry).some(([path]) => path === "/api/entries"),
-    false,
-  );
+  assert.equal(await button("重新确认登录状态").count(), 0);
+  await sso.waitFor();
+  assert.deepEqual(loginResponses(beforeRetry), throughSession);
   await fits();
-  await button("重新确认登录状态").click();
+  // A plain session refresh could accept a different account. Require a new
+  // embedded attempt and a matching confirmation before reading entries again.
+  const restart = responses.length;
+  const [newPickup, newSession] = await Promise.all([
+    frameResult(200),
+    page.waitForResponse(sessionUrl),
+  ]);
+  assert.deepEqual(newPickup, success);
+  assert.deepEqual(await newSession.json(), newPickup);
   await button("退出").waitFor();
+  assert.deepEqual(loginResponses(restart), [...throughSession, ["/api/entries", 200]]);
+  await page.clock.resume();
   assert.equal(await page.evaluate(() => window.hostLoaded), true);
   inPlace();
   page.once("dialog", (dialog) => dialog.accept());

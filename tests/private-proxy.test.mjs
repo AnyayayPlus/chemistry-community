@@ -110,6 +110,7 @@ test("private community proxy authenticates the edge and isolates password recov
     [admin, "/api/login", "POST", admin],
     [recovery, "/api/admin/login", "POST", recovery],
     [admin, "/api/entries", "POST", recovery],
+    [admin, "/api/admin/oidc/frame", "POST", admin],
     [recovery, "/api/admin/oidc/callback", "GET", recovery],
     [admin, "/api/account/login", "POST", admin],
     [admin, "/api/internal/editor-identity", "POST", admin],
@@ -136,7 +137,7 @@ test("private community proxy authenticates the edge and isolates password recov
   assert.equal(seen[0].headers.authorization, undefined);
   assert.equal(seen[0].headers["x-forwarded-host"], undefined);
   assert.equal((await send(recovery, "/api/login", "POST", { origin: recovery })).statusCode, 303);
-  for (const route of ["session", "login", "frame", "complete", "cancel", "logout"]) {
+  for (const route of ["session", "login", "complete", "cancel", "logout"]) {
     const path = "/api/admin/oidc/" + route;
     const method = route === "session" ? "GET" : "POST";
     assert.equal((await send(admin, path, method, { origin: admin })).statusCode, 303);
@@ -149,8 +150,10 @@ test("private community proxy authenticates the edge and isolates password recov
       assert.equal((await send(admin, path, method, { origin: recovery })).statusCode, 403);
   }
   const path = "/api/admin/oidc/callback?state=test&code=sample";
-  assert.equal((await send(admin, path)).statusCode, 303);
+  const frame = { "sec-fetch-dest": "iframe", "sec-fetch-site": "cross-site" };
+  assert.equal((await send(admin, path, "GET", frame)).statusCode, 303);
   assert.equal(seen.at(-1).url, path);
+  for (const [key, value] of Object.entries(frame)) assert.equal(seen.at(-1).headers[key], value);
   for (const [disabled, active, inactive] of [
     ["admin", recovery, admin],
     ["recovery", admin, recovery],

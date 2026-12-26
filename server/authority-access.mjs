@@ -250,6 +250,7 @@ function provider(env, purpose, seen) {
           return createAuth({
             ...options,
             appUrl: origin,
+            frameOrigin: env.SEER_FRAME_ORIGIN || "https://id-embed.seeridia.link",
             issuer,
             clientId,
             clientSecret: secret,

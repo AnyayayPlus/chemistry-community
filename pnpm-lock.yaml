@@ -179,8 +179,8 @@ importers:
   .:
     dependencies:
       '@seeridia/authority-server':
-        specifier: 0.1.4
-        version: 0.1.4
+        specifier: 0.2.0
+        version: 0.2.0
       openid-client:
         specifier: ^6.9.1
         version: 6.9.1
@@ -189,11 +189,11 @@ importers:
         specifier: ^5.3.0
         version: 5.3.0
       '@seeridia/authority':
-        specifier: 0.1.4
-        version: 0.1.4
+        specifier: 0.2.0
+        version: 0.2.0
       '@seeridia/authority-react':
-        specifier: 0.1.4
-        version: 0.1.4(react@19.3.1)
+        specifier: 0.2.0
+        version: 0.2.0(react@19.3.1)
       '@tailwindcss/vite':
         specifier: ^4.3.3
         version: 4.3.3(@voidzero-dev/vite-plus-core@1.0.0(@types/node@24.19.2)(jiti@2.7.0)(typescript@7.0.2))
@@ -1432,13 +1432,13 @@ packages:
   '@sec-ant/readable-stream@0.4.1':
     resolution: {integrity: sha512-831qok9r2t8AlxLko40y2ebgSDhenenCatLVeW/uBtnHPyhHOvG0C7TvfgecV+wHzIm5KUICgzmVpWS+IMEAeg==}
 
-  '@seeridia/authority-react@0.1.4':
-    resolution: {integrity: sha512-q/pXBA3dQw+mTzp2B3X7a3a/vm2m7OYsVdeFqwGc7FBIiNsiTGvnD/A4E6a42t8LvQ1Of8XB4EJ/I2LOUJr0OQ==}
+  '@seeridia/authority-react@0.2.0':
+    resolution: {integrity: sha512-HqGluNaIyfy1CNFpyrZrerBV/v3WH8jfQAy3ICpnq+AokjRP1QHvN8oIPDTki3opbs9qbDKYFGRs4fG+YfDOmg==}
     peerDependencies:
       react: '>=18 <20'
 
-  '@seeridia/authority-server@0.1.4':
-    resolution: {integrity: sha512-88GsOlych4ii7DRjgExvPQjlPTIypPAE3aSx3KXpr0qHaGnlyGpqhFhD18DjS9QXiBdaCInBh1cMEIuPFDa05Q==}
+  '@seeridia/authority-server@0.2.0':
+    resolution: {integrity: sha512-D0+87SZu62P6OR0a8ZP6OaGykON+8HZQRYMimtIgSi3DNqMK7SxmYd7hM3+xNt+L3UYOEEapaxM9DWAIR7xt1A==}
     engines: {node: '>=24'}
     peerDependencies:
       express: ^5.1.0
@@ -1452,8 +1452,8 @@ packages:
       hono:
         optional: true
 
-  '@seeridia/authority@0.1.4':
-    resolution: {integrity: sha512-PD2X8vvYILADJNuLJh29qtjem2hVY0nIY0W4Ctejp2f5om9ok8HUIbZdorEi/7K/DkRLYzlCdG+T4OEl6uvNtg==}
+  '@seeridia/authority@0.2.0':
+    resolution: {integrity: sha512-QWLjHy7pPnYP+EU/0Nxz+sQY7pOzYl9YjTCD5EPDHqUdbpp7OMjBBfv1k8rnaEL6H39EpUne4xd7jYkLTWK0OA==}
 
   '@shadcn/registry@0.2.1':
     resolution: {integrity: sha512-wMvZ3DGdnhCwtpeFbwKybSGfCcP52bZX77jMKgZvupmirgyA5KRLlkeQXkI2RGHIaD8TX2iWe2wcIEjjqzg2FQ==}
@@ -4459,16 +4459,16 @@ snapshots:
 
   '@sec-ant/readable-stream@0.4.1': {}
 
-  '@seeridia/authority-react@0.1.4(react@19.3.1)':
+  '@seeridia/authority-react@0.2.0(react@19.3.1)':
     dependencies:
-      '@seeridia/authority': 0.1.4
+      '@seeridia/authority': 0.2.0
       react: 19.3.1
 
-  '@seeridia/authority-server@0.1.4':
+  '@seeridia/authority-server@0.2.0':
     dependencies:
       openid-client: 6.9.1
 
-  '@seeridia/authority@0.1.4': {}
+  '@seeridia/authority@0.2.0': {}
 
   '@shadcn/registry@0.2.1':
     dependencies:

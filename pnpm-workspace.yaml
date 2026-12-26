@@ -2,9 +2,9 @@ catalog:
   vite: npm:@voidzero-dev/vite-plus-core@1.0.0
   vite-plus: 1.0.0
 minimumReleaseAgeExclude:
-  - "@seeridia/authority-react@0.1.4"
-  - "@seeridia/authority-server@0.1.4"
-  - "@seeridia/authority@0.1.4"
+  - "@seeridia/authority-react@0.2.0"
+  - "@seeridia/authority-server@0.2.0"
+  - "@seeridia/authority@0.2.0"
 overrides:
   vite@*: "catalog:"
 peerDependencyRules:

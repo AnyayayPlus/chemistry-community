@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { BrowserAuth, Phase } from "@seeridia/authority";
+import type { BrowserAuth } from "@seeridia/authority";
 import { AuthProvider, useAuth, useSession } from "@seeridia/authority-react";
-import { useFrameLogin } from "@/lib/use-frame-login";
-import "@seeridia/authority/brand/button.css";
+import { CommunityLogin } from "@/components/community-login";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -99,154 +98,40 @@ async function readEntries(signal: AbortSignal): Promise<Entry[]> {
   return entries;
 }
 
-const messages: Record<Phase, string> = {
-  idle: "",
-  waiting: "",
-  checking: "正在确认登录状态…",
-  "signed-in": "正在核验管理权限…",
-  redirecting: "正在打开 SEER…",
-  cancelling: "正在取消登录…",
-  cancelled: "已取消登录。",
-  blocked: "暂时无法打开登录表单，请稍后重试。",
-  expired: "登录已过期，请重新登录。",
-  denied: "当前账号没有访问权限，请换用有权限的账号。",
-  unavailable: "暂时无法连接登录服务，请稍后重试。",
-  unconfirmed: "尚未确认会话状态，请重新核对。",
-  review: "请把下方核验编号交给管理员，核验后重新登录。",
-  "signing-out": "正在退出…",
-};
-
-type FrameLogin = ReturnType<typeof useFrameLogin>;
-function CommunityLogin({ phase, login }: { phase: Phase; login: FrameLogin }) {
-  const auth = useAuth();
-  const { attempt, result, form, frame, height, action, loaded, start, confirm, cancel } = login;
-  const reference = result?.reference;
-  const code = useRef<HTMLElement>(null);
-  const [feedback, setFeedback] = useState("");
-  const copyReference = async () => {
-    const element = code.current;
-    if (!element || !reference) return;
-    try {
-      await navigator.clipboard.writeText(reference);
-      if (code.current === element) setFeedback("已复制核验编号，请交给管理员。");
-    } catch {
-      if (code.current !== element) return;
-      element.focus();
-      window.getSelection()?.selectAllChildren(element);
-      setFeedback("请手动复制下方编号，交给管理员。");
-    }
-  };
-  const busy = ["checking", "cancelling", "signed-in", "redirecting", "signing-out"].includes(
-    phase,
-  );
-  return (
-    <div
-      className="seer-embed flex min-w-0 flex-col gap-3 text-center text-sm wrap-anywhere"
-      data-phase={phase}
-    >
-      <p
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-        className="text-muted-foreground empty:hidden"
-      >
-        {phase === "review" && feedback ? feedback : messages[phase]}
-      </p>
-      {phase === "review" && (
-        <>
-          <code
-            ref={code}
-            tabIndex={0}
-            className="min-w-0 rounded-lg bg-[#1e53b0]/7 p-2.5 text-[13px] select-all"
-          >
-            {reference}
-          </code>
-          <Button
-            type="button"
-            className="seer-embed-button min-h-[46px] bg-[#1e53b0] text-white"
-            onClick={copyReference}
-          >
-            复制核验编号
-          </Button>
-          <Button
-            type="button"
-            variant="link"
-            className="seer-embed-link self-center text-[13px] text-muted-foreground"
-            onClick={start}
-          >
-            核验后重新登录
-          </Button>
-        </>
-      )}
-      {phase === "waiting" && attempt && (
-        <>
-          <iframe
-            ref={frame}
-            name={attempt.target}
-            title="SEER 登录"
-            sandbox="allow-scripts allow-forms allow-same-origin"
-            className="block w-full min-w-0 border-0"
-            height={height}
-            onLoad={loaded}
-          />
-          <form ref={form} method="post" action={action} target={attempt.target} hidden>
-            <input type="hidden" name="attempt" value={attempt.id} />
-          </form>
-        </>
-      )}
-      {phase === "unconfirmed" && (
-        <Button type="button" onClick={attempt ? confirm : () => auth.getSession()}>
-          重新确认登录状态
-        </Button>
-      )}
-      {attempt && (
-        <Button type="button" variant="outline" onClick={() => void cancel()}>
-          取消登录
-        </Button>
-      )}
-      {!attempt && !busy && phase !== "review" && phase !== "unconfirmed" && (
-        <button type="button" className="seer-button" onClick={start}>
-          使用 SEER 登录
-        </button>
-      )}
-    </div>
-  );
-}
-
 export default function App() {
-  const [options, setOptions] = useState<LoginOptions | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [options, setOptions] = useState<LoginOptions | "failed" | null>(null);
   useEffect(() => {
+    if (options !== null) return;
     const controller = new AbortController();
     const { signal } = controller;
     void api("/api/admin/login-options", { signal }).then(
       (data) => {
-        if (!signal.aborted) setOptions(data);
+        if (!signal.aborted) setOptions(data ?? "failed");
       },
       () => {
-        if (!signal.aborted) setFailed(true);
+        if (!signal.aborted) setOptions("failed");
       },
     );
     return () => controller.abort();
-  }, []);
+  }, [options]);
 
-  if (failed || (options && (options.sso ? options.sdk !== true : !options.legacy)))
-    return (
-      <div className="min-h-screen grid place-content-center gap-3 text-muted-foreground">
-        暂时无法读取登录配置
-        <Button variant="outline" onClick={() => window.location.reload()}>
-          重试
-        </Button>
-      </div>
-    );
-  if (!options) return <Loading />;
-  if (options.sso === true)
+  if (options === null) return <Loading />;
+  if (options !== "failed" && options.sso === true && options.sdk === true)
     return (
       <AuthProvider basePath="/api/admin/oidc">
         <SdkAdmin loginOptions={options} />
       </AuthProvider>
     );
-  return <Admin loginOptions={options} />;
+  if (options !== "failed" && options.sso === false && options.legacy === true)
+    return <Admin loginOptions={options} />;
+  return (
+    <div className="min-h-screen grid place-content-center gap-3 text-muted-foreground">
+      暂时无法读取登录配置
+      <Button variant="outline" onClick={() => setOptions(null)}>
+        重试
+      </Button>
+    </div>
+  );
 }
 
 function Loading() {
@@ -256,20 +141,19 @@ function Loading() {
 }
 
 function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
-  const login = useFrameLogin(useAuth());
-  // Only subscribe to visibility refreshes outside a frame attempt. In particular,
-  // a session notification cannot admit an account before the ID comparison.
-  if (login.result)
-    return (
-      <LoginCard loginOptions={loginOptions}>
-        <CommunityLogin key={login.result.phase} phase={login.result.phase} login={login} />
-      </LoginCard>
-    );
-  return <SessionAdmin loginOptions={loginOptions} login={login} />;
-}
-function SessionAdmin({ loginOptions, login }: { loginOptions: LoginOptions; login: FrameLogin }) {
   const auth = useAuth();
   const session = useSession();
+  // The React SDK refreshes idle sessions on visibility changes. Embedded
+  // sign-in leaves the session in signed-in until the first refresh.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible" && auth.getSnapshot().phase === "signed-in")
+        void auth.getSession();
+    };
+    document.addEventListener("visibilitychange", refresh);
+    return () => document.removeEventListener("visibilitychange", refresh);
+  }, [auth]);
+
   const account =
     session.status === "authenticated" &&
     (session.phase === "idle" || session.phase === "signed-in")
@@ -278,22 +162,28 @@ function SessionAdmin({ loginOptions, login }: { loginOptions: LoginOptions; log
   // Keep the editor mounted only across a temporary outage. Another account gets a fresh view.
   const interrupted = session.status === "unavailable" && session.phase === "unavailable";
   const [lastAccount, setLastAccount] = useState(account);
-  if (!interrupted && account !== lastAccount) setLastAccount(account);
+  const [revoked, setRevoked] = useState(false);
+  const onSessionExpired = useCallback(() => setRevoked(true), []);
+  if (!interrupted && account !== lastAccount) {
+    setLastAccount(account);
+    setRevoked(false);
+  }
   const owner = interrupted ? lastAccount : account;
-  if (owner)
+  const denied = revoked || (loginOptions.enrollOnly && owner !== undefined);
+  if (owner && !denied)
     return (
       <Admin
         key={owner}
         loginOptions={loginOptions}
         auth={auth}
-        loginFrame={login}
+        onSessionExpired={onSessionExpired}
         interrupted={interrupted}
       />
     );
   if (session.status === "loading" && session.phase === "idle") return <Loading />;
   return (
     <LoginCard loginOptions={loginOptions}>
-      <CommunityLogin phase={session.phase} login={login} />
+      <CommunityLogin phase={denied ? "denied" : session.phase} reference={session.reference} />
     </LoginCard>
   );
 }
@@ -306,12 +196,12 @@ function LoginCard({
   children: ReactNode;
 }) {
   return (
-    <div className="min-h-screen grid place-items-center bg-muted/40 p-6">
-      <Card className="w-full min-w-0 max-w-sm sm:[--card-spacing:--spacing(6)]">
+    <main className="grid min-h-dvh grid-cols-1 place-items-center bg-muted/40 p-3 sm:p-6">
+      <Card className="w-full min-w-0 max-w-md sm:[--card-spacing:--spacing(6)]">
         {loginOptions.sso ? (
           <CardHeader className="gap-2">
-            <div className="mb-3 flex items-center gap-2 text-sm font-medium">
-              <FlaskConical className="size-4" aria-hidden="true" />
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-sm font-medium">
+              <FlaskConical className="size-4 text-[#1e53b0]" aria-hidden="true" />
               Chemistry Note
               <span className="font-normal text-muted-foreground">/ Community</span>
             </div>
@@ -330,21 +220,21 @@ function LoginCard({
             <CardDescription>登录后管理化学笔记的共建与支持名单。</CardDescription>
           </CardHeader>
         )}
-        <CardContent className="flex flex-col gap-3">{children}</CardContent>
+        <CardContent className="flex min-w-0 flex-col gap-3">{children}</CardContent>
       </Card>
-    </div>
+    </main>
   );
 }
 
 function Admin({
   loginOptions,
   auth,
-  loginFrame,
+  onSessionExpired,
   interrupted = false,
 }: {
   loginOptions: LoginOptions;
   auth?: BrowserAuth;
-  loginFrame?: FrameLogin;
+  onSessionExpired?: () => void;
   interrupted?: boolean;
 }) {
   const [loading, setLoading] = useState(true),
@@ -370,10 +260,12 @@ function Admin({
   const failure = useCallback(
     (err: unknown, signal: AbortSignal) => {
       if (signal.aborted) return;
-      if (err instanceof SessionExpired) clearSession();
-      else setError(err instanceof Error ? err.message : "操作失败，请重试");
+      if (err instanceof SessionExpired) {
+        clearSession();
+        onSessionExpired?.();
+      } else setError(err instanceof Error ? err.message : "操作失败，请重试");
     },
-    [clearSession],
+    [clearSession, onSessionExpired],
   );
   const load = useCallback(
     async (signal: AbortSignal) => {
@@ -486,7 +378,7 @@ function Admin({
   };
   const field = (key: keyof Entry, value: string | number | boolean) =>
     setEditing((prev) => (prev ? { ...prev, [key]: value } : null));
-  if (auth && (interrupted || (!rows && !loading && error && editing))) {
+  if (auth && (interrupted || (!rows && !loading))) {
     const retry = async () => {
       const { signal } = requests.current;
       const account = auth.getSnapshot().user?.id;
@@ -497,7 +389,7 @@ function Admin({
     };
     return (
       <LoginCard loginOptions={loginOptions}>
-        <div data-phase="unavailable" className="seer-embed flex flex-col gap-3">
+        <div data-phase="unavailable" className="flex flex-col gap-3">
           <p role="status" className="text-sm text-muted-foreground">
             暂时无法复核管理权限，已暂停操作。{editing && "草稿暂存于本页，请勿刷新。"}
           </p>
@@ -520,26 +412,22 @@ function Admin({
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        {loginFrame ? (
-          <CommunityLogin phase={error ? "unavailable" : "denied"} login={loginFrame} />
-        ) : (
-          <form onSubmit={login}>
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="password">管理员恢复密码</FieldLabel>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-              </Field>
-              <Button type="submit">登录</Button>
-            </FieldGroup>
-          </form>
-        )}
+        <form onSubmit={login}>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="password">管理员恢复密码</FieldLabel>
+              <Input
+                id="password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </Field>
+            <Button type="submit">登录</Button>
+          </FieldGroup>
+        </form>
       </LoginCard>
     );
   const filtered = rows.filter(

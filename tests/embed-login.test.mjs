@@ -7,6 +7,7 @@ import { serveCommunity } from "./support/http.mjs";
 import { testIssuer } from "./support/issuer.mjs";
 
 const base = "/api/admin/oidc/";
+const privateFrame = "https://id-embed.seeridia.link";
 const attempt = () => randomBytes(16).toString("hex");
 const cookie = (response, name) =>
   response.headers["set-cookie"]?.find((line) => line.startsWith(name + "="))?.split(";")[0];
@@ -37,22 +38,45 @@ function silent(response, status = 404) {
   assert.equal(cookie(response, "cc_admin"), undefined);
 }
 
-function ready(response, flow) {
+function callbackScript(response, flow) {
   assert.equal(response.status, 200);
   assert.match(response.headers["content-type"], /^text\/html\b/);
   assert.equal(response.headers["cache-control"], "private, no-store");
   assert.equal(response.headers["referrer-policy"], "no-referrer");
   assert.equal(response.headers["set-cookie"], undefined);
   const script = response.text.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
-  assert.ok(script, "expected a nonce-protected popup script");
+  assert.ok(script, "expected a nonce-protected callback script");
   const policy = response.headers["content-security-policy"];
   assert.equal(policy.match(/(?:^|;)\s*script-src\s+([^;]+)/)?.[1], "'nonce-" + script[1] + "'");
+  if (flow.embedded) {
+    assert.equal(response.headers["x-frame-options"], "SAMEORIGIN");
+    assert.match(policy, /frame-ancestors 'self'/);
+  }
   for (const key of ["code", "state", "iss", "error_description"]) {
     const value = flow.callback.searchParams.get(key);
     if (value) assert.ok(!response.text.includes(value));
   }
-  // The popup only wakes the opener. It cannot deliver a user, grant or review.
+  return script[2];
+}
+
+function ready(response, flow) {
+  const script = callbackScript(response, flow);
+  // Both SDK modes only notify the initiating window. Results require /complete.
   const messages = [];
+  if (flow.embedded) {
+    const parent = {
+      postMessage(data, origin) {
+        messages.push([origin, structuredClone(data)]);
+      },
+    };
+    runInNewContext(
+      script,
+      { history: { replaceState() {} }, location: flow.callback, window: { parent } },
+      { timeout: 1000 },
+    );
+    assert.deepEqual(messages, [[flow.callback.origin, { type: "seer:ready", attempt: flow.id }]]);
+    return;
+  }
   class BroadcastChannel {
     constructor(name) {
       this.name = name;
@@ -63,7 +87,7 @@ function ready(response, flow) {
     close() {}
   }
   runInNewContext(
-    script[2],
+    script,
     {
       BroadcastChannel,
       history: { replaceState() {} },
@@ -87,10 +111,11 @@ function pendingId(db, purpose) {
   return row.id;
 }
 
-async function setup(t, { enrollOnly = false } = {}) {
+async function setup(t, { enrollOnly = false, frameOrigin } = {}) {
   const issuer = await testIssuer();
   t.after(issuer.close);
   const env = { ...issuer.environment(), ...issuer.environment("admin") };
+  if (frameOrigin !== undefined) env.SEER_FRAME_ORIGIN = frameOrigin;
   if (enrollOnly) {
     env.ADMIN_OIDC_ENROLL_ONLY = "true";
     env.ADMIN_OIDC_SUB = "";
@@ -108,14 +133,23 @@ async function setup(t, { enrollOnly = false } = {}) {
   const entries = (cookie) => send(admin, "/api/entries", { headers: { cookie } });
   const complete = ({ id, cookie }) => post("complete", { attempt: id }, cookie);
   const cancel = ({ id, cookie }) => post("cancel", { attempt: id }, cookie);
-  const finish = ({ callback, cookie }) =>
-    send(callback.origin, callback.pathname + callback.search, { headers: { cookie } });
+  const finish = ({ callback, cookie, embedded }) =>
+    send(callback.origin, callback.pathname + callback.search, {
+      headers: { cookie, ...(embedded && { "sec-fetch-dest": "iframe" }) },
+    });
 
-  async function authorize(start, site) {
+  async function authorize(start, site, embedded = false) {
     assert.equal(start.status, 303);
     const location = new URL(start.headers.location);
-    assert.equal(location.origin, issuer.origin);
-    const authorization = await fetch(location, { redirect: "manual" });
+    if (embedded) {
+      assert.equal(location.origin, frameOrigin || privateFrame);
+      assert.equal(location.pathname, "/api/v1/frame");
+      assert.match(location.searchParams.get("state"), /^frame\.[\w-]{43}$/);
+      assert.equal(location.searchParams.get("redirect_uri"), admin + base + "callback");
+    } else assert.equal(location.origin, issuer.origin);
+    // Emulate the frame's handoff to the local issuer. Never contact the private host.
+    const target = embedded ? issuer.issuer + "/oauth2/authorize" + location.search : location;
+    const authorization = await fetch(target, { redirect: "manual" });
     assert.equal(authorization.status, 303);
     const callback = new URL(authorization.headers.get("location"));
     assert.equal(callback.origin, site);
@@ -123,17 +157,23 @@ async function setup(t, { enrollOnly = false } = {}) {
     return callback;
   }
 
-  async function begin({ id = attempt(), previous = "", returnTo = "/", frame = false } = {}) {
-    const start = frame
-      ? await post("frame", { attempt: id }, previous)
-      : await post("login", id ? { attempt: id, returnTo } : { returnTo }, previous);
-    const callback = await authorize(start, admin);
+  async function begin({
+    id = attempt(),
+    previous = "",
+    returnTo = "/",
+    embedded = Boolean(id),
+  } = {}) {
+    const fields = embedded
+      ? { mode: "embedded", attempt: id }
+      : { returnTo, ...(id && { attempt: id }) };
+    const start = await post("login", fields, previous);
+    const callback = await authorize(start, admin, embedded);
     assert.equal(callback.pathname, base + "callback");
     assert.equal(callback.searchParams.get("iss"), issuer.issuer);
     if (id) assert.ok(!start.headers.location.includes(id));
     const proof = start.headers["set-cookie"].find((line) => /^seer\.[\w-]+\.login=/.test(line));
     assert.match(proof, /; HttpOnly\b/);
-    return { id, callback, cookie: proof.split(";")[0] };
+    return { id, callback, cookie: proof.split(";")[0], embedded };
   }
 
   async function readerLogin() {
@@ -179,38 +219,73 @@ async function setup(t, { enrollOnly = false } = {}) {
   };
 }
 
-test("private frame exposes no callback data and can only collect a browser-bound review", async (t) => {
-  const { admin, reader, post, begin, send, complete, entries, db } = await setup(t, {
-    enrollOnly: true,
-  });
+test("only the SDK login form can start an embedded attempt", async (t) => {
+  const { reader, post } = await setup(t);
   const id = attempt();
+  json(await post("frame", { attempt: id }), 404, { error: "not_found" });
   for (const fields of [
-    {},
-    { attempt: "bad" },
-    { attempt: id, returnTo: "/" },
-    { attempt: id, method: "github" },
+    { mode: "embedded" },
+    { mode: "embedded", attempt: "bad" },
+    { mode: "embedded", attempt: id, method: "github" },
+    { mode: "embedded", attempt: id, frameOrigin: reader },
+    { mode: "frame", attempt: id },
     [
+      ["mode", "embedded"],
       ["attempt", id],
       ["attempt", id],
     ],
   ]) {
-    assert.equal((await post("frame", fields)).status, 400);
+    json(await post("login", fields), 400, { error: "invalid_request" });
   }
-  assert.equal((await post("frame", { attempt: id }, "", { origin: reader })).status, 403);
-  const flow = await begin({ frame: true });
-  const { callback, cookie } = flow;
-  const response = await send(admin, callback.pathname + callback.search, {
-    headers: { cookie, "sec-fetch-dest": "iframe" },
+  const fields = { mode: "embedded", attempt: id };
+  assert.equal((await post("login", fields, "", { origin: reader })).status, 403);
+});
+
+test("the configured frame origin only changes the embedded authorization destination", async (t) => {
+  const { begin, finish, complete } = await setup(t, { frameOrigin: "http://localhost:8123" });
+  for (const embedded of [true, false]) {
+    const flow = await begin({ embedded });
+    ready(await finish(flow), flow);
+    const result = json(await complete(flow), 403);
+    assert.equal(result.status, "review");
+  }
+});
+
+test("a cross-site iframe without the login cookie can only retry the callback", async (t) => {
+  const { admin, begin, finish, send, complete, settings, db } = await setup(t, {
+    enrollOnly: true,
   });
+  const flow = await begin();
+  const { callback } = flow;
+  const visit = (headers) => send(admin, callback.pathname + callback.search, { headers });
+  const headers = { "sec-fetch-dest": "iframe", "sec-fetch-site": "cross-site" };
+  silent(await visit({ ...headers, "sec-fetch-site": "same-origin" }));
+  silent(await visit({ ...headers, "sec-fetch-dest": "document" }));
+  const response = await visit(headers);
   silent(response, 200);
-  assert.equal(response.headers["x-frame-options"], "SAMEORIGIN");
-  assert.match(response.headers["content-security-policy"], /frame-ancestors 'self'/);
-  assert.doesNotMatch(response.text, /<script|[?&](state|code)=/);
-  assert.equal((await complete({ ...flow, cookie: "" })).status, 404);
+  assert.ok(!response.text.includes(flow.id));
+  const navigations = [];
+  runInNewContext(
+    callbackScript(response, flow),
+    {
+      history: { replaceState: (_, __, path) => navigations.push(path) },
+      location: {
+        href: callback.href,
+        pathname: callback.pathname,
+        replace: (href) => navigations.push(href),
+      },
+    },
+    { timeout: 1000 },
+  );
+  assert.deepEqual(navigations, [callback.pathname, callback.href]);
+  assert.equal(settings.exchanges, 0);
+  json(await complete(flow), 202, { status: "pending" });
+  ready(await finish(flow), flow);
+  assert.equal(settings.exchanges, 1);
+  expired(await complete({ ...flow, cookie: "" }));
   json(await complete(flow), 403, { status: "review", reference: pendingId(db, "admin") });
   expired(await complete(flow));
   assert.equal(adminSessions(db), 0);
-  assert.equal((await entries(cookie)).status, 401);
 });
 
 test("admin SDK accepts only same-origin forms with one valid attempt", async (t) => {
@@ -266,7 +341,7 @@ test("a new attempt replaces the previous browser flow but not a different brows
   empty(await cancel(next));
   empty(await cancel(next));
   silent(await finish(next));
-  expired(await complete(next));
+  json(await complete(next), 409, { error: "cancelled" });
   assert.equal(settings.exchanges, 0);
   json(await complete(other), 202, { status: "pending" });
   empty(await cancel(other));
@@ -482,7 +557,7 @@ for (const [reason, options, status] of /** @type {[string, object, number][]} *
   ["replayed grant", { exchangeStatus: 409 }, 403],
   ["cacheable admin grant", { maxAgeSeconds: 60 }, 503],
 ])) {
-  test("popup pickup reports " + reason + " once without a session", async (t) => {
+  test("embedded pickup reports " + reason + " once without a session", async (t) => {
     const { settings, begin, finish, complete, db } = await setup(t);
     Object.assign(settings, options);
     const flow = await begin();
@@ -565,7 +640,8 @@ test("cancel and logout release a ready grant exactly once before pickup", async
     assert.equal(settings.releases, releases);
     empty(action === "cancel" ? await cancel(flow) : await post("logout", {}, flow.cookie));
     empty(await cancel(flow));
-    expired(await complete(flow));
+    if (action === "cancel") json(await complete(flow), 409, { error: "cancelled" });
+    else expired(await complete(flow));
     assert.equal(settings.releases, releases + 1);
   }
   assert.equal(adminSessions(db), 0);
@@ -610,7 +686,7 @@ for (const stage of ["exchange", "pickup"]) {
     assert.equal(settings.releases, releases + 1);
     assert.deepEqual(sessions(), before);
     silent(await finish(flow));
-    expired(await complete(flow));
+    json(await complete(flow), 409, { error: "cancelled" });
   });
 }
 
