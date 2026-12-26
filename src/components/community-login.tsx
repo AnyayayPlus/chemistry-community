@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 
 const notices: Partial<Record<Snapshot["phase"], string>> = {
   idle: "",
-  denied: "当前账号没有访问权限，请换用有权限的账号。",
+  denied: "登录未完成。请重试或切换账号。",
   unconfirmed: "无法确认本次登录的账号，请重新登录。",
   blocked: "暂时无法打开登录表单，请稍后重试。",
 };

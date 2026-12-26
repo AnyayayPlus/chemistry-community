@@ -402,6 +402,13 @@ test("V20 · isolated admin production bundle, embedded private SSO, transient f
   provider.settings.cancel = true;
   assert.deepEqual(await frameResult(403, button("核验后重新登录")), { error: "access_denied" });
   await phase("denied");
+  // Closing the issuer form and a policy refusal both use OAuth access_denied.
+  // A cancellation says nothing about the user's permissions.
+  assert.equal(
+    await page.locator('[data-phase="denied"] [role="status"]').innerText(),
+    "登录未完成。请重试或切换账号。",
+  );
+  assert.equal(await sso.isVisible(), true);
   provider.settings.cancel = false;
   provider.settings.group = false;
   assert.deepEqual(await frameResult(403), { error: "access_denied" });
