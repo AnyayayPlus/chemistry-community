@@ -296,6 +296,13 @@ test("V20 · isolated admin production bundle, multi-user embedded SSO, transien
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.setViewportSize({ width: 375, height: 812 });
   await visit(admin.origin);
+  await allow.waitFor();
+  await phase("waiting");
+  assert.equal(await page.locator('[data-slot="card"]').count(), 0);
+  assert.equal(await iframe.count(), 1);
+  await fits();
+  await page.keyboard.press("Escape");
+  await phase("cancelled");
   await sso.waitFor();
   await fits();
   assert.equal(await page.locator("input[type=password]").count(), 0);
@@ -416,7 +423,7 @@ test("V20 · isolated admin production bundle, multi-user embedded SSO, transien
   };
   const [cancelled] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
-    button("取消登录").click(),
+    page.keyboard.press("Escape"),
   ]);
   await checkCancellation(cancelled, pending);
   const leaving = await startFrame();
@@ -503,7 +510,7 @@ test("V20 · isolated admin production bundle, multi-user embedded SSO, transien
   assert.ok(await hasAdminCookie());
   const [abandoned] = await Promise.all([
     page.waitForResponse(admin.origin + base + "cancel"),
-    button("取消登录").click(),
+    page.evaluate(() => window.dispatchEvent(new Event("pagehide"))),
   ]);
   assert.equal(abandoned.status(), 204);
   assert.equal(attemptOf(abandoned), first);

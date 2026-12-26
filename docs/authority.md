@@ -39,9 +39,9 @@ SEER Authority 使用独立的 PostgreSQL。社区 SQLite 保存读者账号、�
 
 ### 登录与退出
 
-管理端使用 npm 发布的 `@seeridia/authority`、`@seeridia/authority-react` 和 `@seeridia/authority-server`。三个包固定为 `0.2.0`。登录按钮使用 `@seeridia/authority/brand/button.css` 的 `.seer-button` 和随包提供的原版 SEER 花标。升级时一起更新版本及 pnpm 锁文件，运行单元测试和浏览器验收。
+管理端使用 npm 发布的 `@seeridia/authority`、`@seeridia/authority-react` 和 `@seeridia/authority-server`。三个包固定为 `0.2.0`。取消或失败后的重试按钮使用 `@seeridia/authority/brand/button.css` 的 `.seer-button` 和随包提供的原版 SEER 花标。升级时一起更新版本及 pnpm 锁文件，运行单元测试和浏览器验收。
 
-私网 SSO 入口通过 `GET /api/admin/login-options` 声明 `sso` 与 `sdk`。登录卡片使用 SDK 的 `mode: "embedded"`，关闭弹窗和整页跳转回退。父页只持有登录事务的浏览器证明。密码、动态码和授权确认只交给身份中心。SDK 核对消息的来源、发送窗口和本次登录标识，定期向 `complete` 查询结果，收到同源回调通知后立即查询。若返回的账号与在线会话不一致，需重新登录。
+私网 SSO 入口通过 `GET /api/admin/login-options` 声明 `sso` 与 `sdk`。首次打开页面后直接显示 SDK 表单，使用 `mode: "embedded"`，关闭弹窗和整页跳转回退。父页只持有登录事务的浏览器证明。密码、动态码和授权确认只交给身份中心。SDK 核对消息的来源、发送窗口和本次登录标识，定期向 `complete` 查询结果，收到同源回调通知后立即查询。若返回的账号与在线会话不一致，需重新登录。
 
 管理端的 `SEER_FRAME_ORIGIN` 默认为 `https://id-embed.seeridia.link`，通过 EasyTier 访问。生产使用独立的 HTTPS 主机，不能填路径或尾斜杠。SEER 管理台中为 `chemistry-admin` 登记的嵌入来源是 `https://chemistry-community.seeridia.link`，回调为该来源下的 `/api/admin/oidc/callback`。请保留私网、权限组及本次二次验证条件。公网表单域名不能提供私网证明。
 
@@ -49,7 +49,7 @@ SEER Authority 使用独立的 PostgreSQL。社区 SQLite 保存读者账号、�
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| POST | `/login` | 发起 SDK 登录。站内按钮使用嵌入模式和本次登录标识 |
+| POST | `/login` | 发起 SDK 登录。首次打开时自动嵌入，重试时创建新的登录标识 |
 | GET | `/callback` | 处理中心回调。框架返回同源空白确认页，仅唤醒原页，不传身份和凭据 |
 | POST | `/complete` | 原页凭浏览器证明和本次登录标识领取结果，发证前再次复核 |
 | POST | `/cancel` | 取消匹配的登录，撤销尚未送达浏览器的对应会话 |

@@ -59,7 +59,7 @@ SQLite 按仓库、目标分支和投稿分支保存待审署名。后台每分�
 | 客户端密钥文件 | `COMMUNITY_OIDC_CLIENT_SECRET_FILE` | `ADMIN_OIDC_CLIENT_SECRET_FILE` |
 | 精确回调路径 | `/api/account/oidc/callback` | `/api/admin/oidc/callback` |
 
-私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。点击「使用 SEER 登录」，在原卡片内完成密码、动态码和授权确认。凭据只提交给 SEER 私网表单。
+私网管理端使用 [SEER SDK](https://github.com/Seeridia/seer-sdk) 的 React 与 Node.js 包。打开页面后直接在 SDK 表单内完成密码、动态码和授权确认。凭据只提交给 SEER 私网表单。
 
 SEER 按 `chemistry-admin` 的准入策略核验私网来源、管理组成员资格和本次 TOTP。首次获准即可登录，社区不创建本地账号或身份关联，每次受保护的管理请求都要通过在线复核。读者仍需核验并绑定社区账号。两端分别配置客户端、服务凭据、证书和回调，会话互不通用。
 

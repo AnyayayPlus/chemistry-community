@@ -153,6 +153,12 @@ function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
     return () => document.removeEventListener("visibilitychange", refresh);
   }, [auth]);
 
+  // Start one embedded attempt on arrival. Logout or cancellation must stay signed out.
+  const initialVisit = useRef(true);
+  useEffect(() => {
+    if (session.status === "authenticated") initialVisit.current = false;
+  }, [session.status]);
+
   const account =
     session.status === "authenticated" &&
     (session.phase === "idle" || session.phase === "signed-in")
@@ -180,9 +186,9 @@ function SdkAdmin({ loginOptions }: { loginOptions: LoginOptions }) {
     );
   if (session.status === "loading" && session.phase === "idle") return <Loading />;
   return (
-    <LoginCard loginOptions={loginOptions}>
-      <CommunityLogin phase={revoked ? "denied" : session.phase} />
-    </LoginCard>
+    <main className="grid min-h-dvh grid-cols-1 place-items-center bg-white px-2">
+      <CommunityLogin phase={revoked ? "denied" : session.phase} initialVisit={initialVisit} />
+    </main>
   );
 }
 
