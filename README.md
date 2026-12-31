@@ -116,10 +116,6 @@ Content-Type: application/json
 
 结果：`201 registered` 新增；`200 already_recorded` 已收录或已登记（不会重新显示管理员隐藏/删除的记录）；`403` 未授权；`409 unverified_fix/conflicting_credit` 未能关联有效修复或已有记录冲突；`422` 无效请求或不符合署名条件；`429/503` 稍后重试。幂等重试使用完全相同的请求，不能因为缓存暂未更新而重复新增。现有 `/api/public` CDN 缓存策略保持不变（边缘缓存最长一天），登记后可等待重新验证或由部署方对该确切公共 URL 有权限地清理缓存。
 
-### GitHub 管理生产 Compose（可选）
+### 生产 Compose（TCR 镜像方式优先）
 
-若已经通过 Dokploy 的 Raw Compose 运行社区服务与同网络命名空间的私网代理，
-请按 [迁移及回退说明](docs/dokploy-migration.md) 复用原服务、实例变量、数据与密钥，
-改由 GitHub Provider 读取 `deploy/dokploy` 分支中生成的 `compose.yaml`。
-新流程默认关闭；只有设置 `DOKPLOY_MANAGED_COMPOSE=true` 才生成部署清单，
-两张镜像由同一源码提交配对并固定 digest。生产切换仍需独立验证和批准。
+推荐启用 `DOKPLOY_TCR_COMPOSE=true`：GitHub Actions 发布同一提交的两个不可变镜像，生成配对 digest 清单留档，校验并晋级 `production` / `proxy-production`，再调用 Dokploy Webhook。Dokploy 仅拉取 TCR 镜像，不从 GitHub clone 仓库。复用现有双容器 Compose 服务及变量、数据与密钥。详细见[迁移及回退说明](docs/dokploy-migration.md#tcr-镜像方式推荐)。原 Git Provider 模式仍可用于直连 GitHub 的实例。

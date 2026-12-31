@@ -43,6 +43,14 @@ test("manifest pins the two published digests and never interpolates deployment 
   ]) assert.throws(() => renderDokployCompose(input), /both published image digests/);
 });
 
+test("TCR-only Compose uses paired production tags with the same template", () => {
+  const output = renderDokployCompose({ ...release, tcrProduction: true });
+  assert.ok(output.includes('image: "' + release.image + ':production"'));
+  assert.ok(output.includes('image: "' + release.image + ':proxy-production"'));
+  assert.equal(output.split("\n").slice(1).join("\n"), renderDokployCompose(release).split("\n").slice(1).join("\n").replace(release.image + "@" + release.digest, release.image + ":production").replace(release.image + "@" + release.proxyDigest, release.image + ":proxy-production"));
+  assert.ok(!output.includes("github.com"));
+});
+
 test("Docker Compose renders the existing two-service security and persistence boundary", (t) => {
   const command = process.env.DOKPLOY_TEST_COMPOSE_BIN || "docker";
   const prefix = process.env.DOKPLOY_TEST_COMPOSE_BIN ? [] : ["compose"];
@@ -168,4 +176,46 @@ test("release branch contains only the generated manifest, is idempotent, and re
   assert.equal(remoteRef(), next);
   assert.equal(git("rev-parse", next + "^"), generated);
   assert.match(git("show", next + ":compose.yaml"), new RegExp(second));
+});
+
+test("TCR promotion verifies both candidates before mutation and both tags after copy", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const work = dir(t);
+  const base = "registry.example.test/org/community";
+  const sha = "a".repeat(40);
+  const app = '{"mediaType":"application/vnd.oci.image.manifest.v1+json","role":"community"}';
+  const proxy = '{"mediaType":"application/vnd.oci.image.manifest.v1+json","role":"proxy"}';
+  const hash = (s) => "sha256:" + createHash("sha256").update(s).digest("hex");
+  const digests = [hash(app), hash(proxy)];
+  writeFileSync(join(work, "git"), '#!/bin/sh\nprintf "%s\\trefs/heads/main\\n" "$GITHUB_SHA"\n', { mode: 0o755 });
+  writeFileSync(join(work, "skopeo"), '#!/usr/bin/env node\n' + `
+const { readFileSync, writeFileSync, appendFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const args = process.argv.slice(2), db = JSON.parse(readFileSync(process.env.MOCK_DB));
+appendFileSync(process.env.MOCK_LOG, args.join(' ') + '\\n');
+if (args[0] === 'inspect') {
+  const value = db[args.at(-1)]; if (!value) process.exit(1); process.stdout.write(value);
+} else if (args[0] === 'copy') {
+  const [src,dst] = args.slice(-2); if (!db[src] || (process.env.FAIL_PROXY === '1' && dst.endsWith(':proxy-production'))) process.exit(1);
+  db[dst]=db[src]; writeFileSync(process.env.MOCK_DB, JSON.stringify(db));
+  writeFileSync(args[args.indexOf('--digestfile')+1], 'sha256:'+createHash('sha256').update(db[src]).digest('hex'));
+} else process.exit(2);
+`, { mode: 0o755 });
+  const dbFile = join(work, "db.json"), logFile = join(work, "log");
+  const candidates = { [`docker://${base}:sha-${sha}`]: app, [`docker://${base}:proxy-sha-${sha}`]: proxy, [`docker://${base}@${digests[0]}`]: app, [`docker://${base}@${digests[1]}`]: proxy };
+  const run = (db, fail = "0") => {
+    writeFileSync(dbFile, JSON.stringify(db)); writeFileSync(logFile, "");
+    return spawnSync("bash", [join(checkout, "scripts/promote-tcr-compose.sh")], { encoding: "utf8", env: { ...process.env, PATH: `${work}:${process.env.PATH}`, IMAGE: base, GITHUB_SHA: sha, DIGEST: digests[0], PROXY_DIGEST: digests[1], MOCK_DB: dbFile, MOCK_LOG: logFile, FAIL_PROXY: fail } });
+  };
+  const good = run(candidates);
+  assert.equal(good.status, 0, good.stderr);
+  const db = JSON.parse(readFileSync(dbFile));
+  assert.equal(db[`docker://${base}:production`], app); assert.equal(db[`docker://${base}:proxy-production`], proxy);
+  const log = readFileSync(logFile, "utf8").trim().split("\n");
+  assert.ok(log[0].includes(`:sha-${sha}`)); assert.ok(log[1].includes(`:proxy-sha-${sha}`));
+  assert.ok(log.at(-2).endsWith(":production")); assert.ok(log.at(-1).endsWith(":proxy-production"));
+  const bad = run({ ...candidates, [`docker://${base}:proxy-sha-${sha}`]: app });
+  assert.notEqual(bad.status, 0); assert.ok(!readFileSync(logFile, "utf8").includes("copy "));
+  const partial = run(candidates, "1");
+  assert.notEqual(partial.status, 0); assert.match(partial.stderr, /promotion unconfirmed/);
 });
