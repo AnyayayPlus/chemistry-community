@@ -74,3 +74,44 @@ SEER 按 `chemistry-admin` 的准入策略核验私网来源、管理组成员�
 推送 `main` 后，GitHub Actions 先检查构建、权限测试和浏览器登录流程。`MIGRATION_FREEZE=true` 会跳过发布。应用使用 `sha-<commit>` 标签，私网代理使用 `proxy-sha-<commit>` 标签。应用同时更新 `latest`。
 
 私网代理和应用必须使用同一提交。固定镜像的 Dokploy 实例要先拉取两张镜像，再同时更新两个服务的镜像引用并部署。只有 `DEPLOY_ENABLED=true` 才会调用 Webhook。Webhook 只请求重新部署当前编排，不会改写固定镜像。上线后核对镜像摘要、健康状态、共享网络、匿名访问边界和数据归属。回退时一并恢复兼容的成对镜像和对应配置，保留 SQLite 数据。
+
+### 自动登记已采纳的 Waline 反馈
+
+可选接口：`POST /api/internal/feedback-credits`。默认关闭，不改变已有管理端登录、读者登录、公开名录或编辑投稿流程。它不是通用的管理员 API：只登记已修复的实名/昵称反馈，不能读取管理名单、创建其他类别、修改、隐藏或删除记录。
+
+部署前按下列方式单独配置，**不要使用管理员凭据、编辑器 token 或 GitHub token 充当登记 token**：
+
+| 变量 | 用途 |
+| --- | --- |
+| `COMMUNITY_FEEDBACK_HOST` | 独立服务域名（不带协议或路径），必须与读者、私网管理、恢复、编辑服务域名分离 |
+| `FEEDBACK_CREDITS_TOKEN_FILE` 或 `FEEDBACK_CREDITS_TOKEN` | 随机 32–128 位 URL-safe 服务令牌；推荐以只读密钥文件挂载，二者不能同时设置 |
+| `FEEDBACK_GITHUB_READ_TOKEN_FILE` 或 `FEEDBACK_GITHUB_READ_TOKEN` | 可选，独立 GitHub PR 读取令牌，用于提高公开仓库的查询限额 |
+| `FEEDBACK_WALINE_BOT_USER_ID` | 自动维护者自身的 Waline 用户 ID，当前为 `65`，不为其登记反馈 credit |
+
+在网关仅将该独立 HTTPS 域名的这一个 POST 路径转发到 community 服务，保留 Host 和 Authorization；限制请求体和请求频率。不要通过管理代理转发，不暴露 `/api/entries`、其他内部 API 或数据库，不添加 CORS。关闭功能时取消两个必需配置并取消该路由。部署前做 SQLite 一致性备份；新增的 `feedback_credits` 表保留来源、合并 SHA 和历史记录 ID，即使管理员隐藏/删除条目也不会被重试恢复。回滚旧版本可保留该附加表，不应删除原始数据。
+
+修复流程：
+
+1. 维护者按教材核验，确认评论是真实、促成实际内容修复且读者自愿留下公开昵称（匿名、机器人、明确不愿署名的留言不登记）。
+2. 在内容 PR 的正文加入一行 `Waline-Feedback: 123`（评论 ID），PR 合并入 `AnyayayPlus/Chemistry-Note` 的 `master`，并由维护者独立核实修复已实际发布。若反馈针对另一章或图片，可以使用明确的 `Waline-Feedback: 123 | 02 微粒间作用力与物质性质/images/晶胞.svg`；请求必须传相同的 `sourcePath`。
+3. 调用接口（下面 ID、PR 号和域名均为示意；不向客户端交付令牌）：
+
+```http
+POST /api/internal/feedback-credits HTTP/1.1
+Host: feedback.example.test
+Authorization: Bearer <独立令牌>
+Content-Type: application/json
+
+{
+  "commentId": 123,
+  "rootId": 123,
+  "path": "/03 分子空间结构与物质性质/01 价层电子对互斥模型.html",
+  "pr": 224
+}
+```
+
+对于回复，`rootId` 是根评论 ID，`commentId` 是实际提出反馈的回复 ID。路径为 Waline 原始的已解码文章路径；默认关联对应 Markdown 文件。若指定 `sourcePath`，只能使用合法仓库相对 Markdown/图片路径，且 PR 正文必须包含上述带路径的精确标记。请求不接受任意名字、邮箱、类别、排序、可见性、URL 或其他字段。
+
+服务端只从固定的 Chemistry Note Waline 公开 API 核对原评论与公开昵称，从固定的 GitHub 仓库核对 PR、目标分支、评论时间早于合并、来源标记及实际文件差异；不依赖调用方传入姓名、不读取 Waline 管理数据。需要维护者自己确认线上发布，服务端的 merged 核对并不证明 CDN 已部署。SQLite 在事务内按评论 ID、登录用户 ID 和规范化昵称去重；已有可见或隐藏条目不作任何修改。多个匿名未登录但主动留昵称的反馈按公开昵称去重，不推断真实身份。公开数据保持 `{feedbackers:[{name}]}`，不公开来源 ID、邮箱或其他身份信息。
+
+结果：`201 registered` 新增；`200 already_recorded` 已收录或已登记（不会重新显示管理员隐藏/删除的记录）；`403` 未授权；`409 unverified_fix/conflicting_credit` 未能关联有效修复或已有记录冲突；`422` 无效请求或不符合署名条件；`429/503` 稍后重试。幂等重试使用完全相同的请求，不能因为缓存暂未更新而重复新增。现有 `/api/public` CDN 缓存策略保持不变（边缘缓存最长一天），登记后可等待重新验证或由部署方对该确切公共 URL 有权限地清理缓存。
