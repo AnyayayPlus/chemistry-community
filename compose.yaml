@@ -1,9 +1,9 @@
-# Generated deployment manifest. Source commit: a666e165ec125ae8ec298df50072d9d589f96fc1
+# Generated deployment manifest. Source commit: d121ff977ec9be6d4142fed9eba44a2ea682bca5
 # Rendered by scripts/render-dokploy-compose.mjs after both images are published.
 # Do not deploy this template or put server-specific settings/secrets here.
 services:
   community:
-    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:40a3c3078d2901bb107a2dde76bd3ef2b7f5a27a167404e9f03dd0af1f7aa473"
+    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:182a81b2e64949eec306fdd4bcb310af98baa9062d152f7a2356c807b3b19b64"
     pull_policy: always
     restart: unless-stopped
     environment:
@@ -107,7 +107,7 @@ services:
       start_period: 5s
 
   private-gateway:
-    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:5b481924cf5f364ae6c8c6527aa6ff869a75a7e86b81634356f114059be8a191"
+    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:fd652a6af68ee3b214c44a0a0ccd31a2ce598407799c7f4a16da1b765811ab23"
     pull_policy: always
     restart: unless-stopped
     read_only: true
