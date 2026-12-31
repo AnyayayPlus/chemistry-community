@@ -38,6 +38,10 @@ jobs:
     if: ${{ vars.MIGRATION_FREEZE != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      image: ${{ steps.coordinates.outputs.image }}
+      digest: ${{ steps.image.outputs.digest }}
+      proxy_digest: ${{ steps.proxy.outputs.digest }}
     env:
       REGISTRY: ${{ vars.TCR_REGISTRY || 'hkccr.ccs.tencentyun.com' }}
       NAMESPACE: ${{ vars.TCR_NAMESPACE }}
@@ -45,6 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Validate image coordinates
+        id: coordinates
         run: |
           set -euo pipefail
           test -n "$NAMESPACE" && test -n "$REPOSITORY"
@@ -52,6 +57,7 @@ jobs:
           [[ "$NAMESPACE" =~ ^[a-z0-9][a-z0-9._-]*$ ]]
           [[ "$REPOSITORY" =~ ^[a-z0-9][a-z0-9._-]*$ ]]
           echo "IMAGE=$REGISTRY/$NAMESPACE/$REPOSITORY" >> "$GITHUB_ENV"
+          echo "image=$REGISTRY/$NAMESPACE/$REPOSITORY" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -82,7 +88,7 @@ jobs:
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:sha-${{ github.sha }}
       - name: Request Dokploy deployment
-        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        if: ${{ vars.DEPLOY_ENABLED == 'true' && vars.DOKPLOY_MANAGED_COMPOSE != 'true' }}
         env:
           DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
         run: |
@@ -104,3 +110,52 @@ jobs:
           echo "Image: ${IMAGE}:sha-${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
           echo "Digest: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
           echo "Private ingress: ${IMAGE}:proxy-sha-${GITHUB_SHA} ${PROXY_DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+  sync-dokploy-compose:
+    needs: publish
+    if: ${{ vars.DOKPLOY_MANAGED_COMPOSE == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Render paired immutable deployment manifest
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          PROXY_DIGEST: ${{ needs.publish.outputs.proxy_digest }}
+        run: |
+          set -euo pipefail
+          node scripts/render-dokploy-compose.mjs "$IMAGE" "$GITHUB_SHA" "$DIGEST" "$PROXY_DIGEST" > "$RUNNER_TEMP/compose.yaml"
+          docker compose --project-name migration-check --env-file deploy/dokploy.example.env \
+            -f "$RUNNER_TEMP/compose.yaml" config --quiet
+      - name: Publish deployment branch
+        id: manifest
+        run: |
+          set -euo pipefail
+          commit=$(scripts/publish-dokploy-manifest.sh "$GITHUB_SHA" "$RUNNER_TEMP/compose.yaml")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ -n "$commit" ]]; then
+            echo "Manifest: deploy/dokploy @ $commit (source $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Request deployment of the published manifest
+        if: ${{ steps.manifest.outputs.commit != '' && vars.DEPLOY_ENABLED == 'true' }}
+        env:
+          DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+          MANIFEST_COMMIT: ${{ steps.manifest.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test -n "$DOKPLOY_WEBHOOK_URL"
+          jq -n --arg sha "$MANIFEST_COMMIT" --arg source "$GITHUB_SHA" \
+            '{ref:"refs/heads/deploy/dokploy", head_commit:{id:$sha,message:("Deploy "+$source)}, commits:[{added:[],modified:["compose.yaml"],removed:[]}]}' > "$RUNNER_TEMP/deploy-request.json"
+          status=$(curl --request POST --fail --silent --show-error --connect-timeout 10 --max-time 45 \
+            -H 'Content-Type: application/json' -H 'x-github-event: push' \
+            --data-binary @"$RUNNER_TEMP/deploy-request.json" \
+            --output "$RUNNER_TEMP/deploy-response.json" --write-out '%{http_code}' "$DOKPLOY_WEBHOOK_URL")
+          test "$status" = '200'
+          jq -e '.message == "Compose deployed successfully"' "$RUNNER_TEMP/deploy-response.json" > /dev/null
+          echo "Dokploy accepted the request; verify container health after deployment." >> "$GITHUB_STEP_SUMMARY"

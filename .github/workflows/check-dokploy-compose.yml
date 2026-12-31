@@ -1,0 +1,23 @@
+name: Validate Dokploy migration
+on:
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'scripts/*dokploy*'
+      - 'tests/dokploy-compose.test.mjs'
+      - '.github/workflows/check-dokploy-compose.yml'
+      - '.github/workflows/deploy.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - run: node --test tests/dokploy-compose.test.mjs
+        env:
+          DOKPLOY_REQUIRE_COMPOSE: '1'
