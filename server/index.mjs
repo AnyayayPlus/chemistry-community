@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
 import { editorContributions } from "./editor-contributions.mjs";
+import { FEEDBACK_CREDIT_PATH, feedbackCredits } from "./feedback-credits.mjs";
 
 import { activateAccounts } from "./accounts.mjs";
 import { accountRoutes } from "./account-routes.mjs";
@@ -58,6 +59,11 @@ const credits = editorContributions(db, {
   token: process.env.EDITOR_CONTRIBUTIONS_TOKEN,
   accountsOnly: Boolean(identity.providers.reader),
   githubToken: process.env.EDITOR_GITHUB_READ_TOKEN,
+});
+const feedback = feedbackCredits(db, {
+  token: readSetting(process.env, "FEEDBACK_CREDITS_TOKEN"),
+  githubToken: readSetting(process.env, "FEEDBACK_GITHUB_READ_TOKEN"),
+  botUserId: process.env.FEEDBACK_WALINE_BOT_USER_ID || "65",
 });
 const routeAccount = accountRoutes({
   db,
@@ -122,12 +128,17 @@ const server = http.createServer(async (req, res) => {
     }
     if (path.startsWith("/api/")) {
       const registerCredit = path === "/api/internal/editor-contributions" && req.method === "POST";
+      const registerFeedback = path === FEEDBACK_CREDIT_PATH && req.method === "POST";
+      if (registerFeedback && !feedback.authorized(req.headers.authorization))
+        return json(res, 403, { error: "需要反馈者登记服务凭据" });
       if (registerCredit && !credits.authorized(req.headers.authorization))
         return json(res, 403, { error: "需要投稿服务凭据" });
       let body = "";
+      if (registerFeedback) req.setEncoding("utf8");
       for await (const chunk of req) {
         body += chunk;
-        if (body.length > 65536) return json(res, 413, { error: "内容过大" });
+        if (registerFeedback ? Buffer.byteLength(body, "utf8") > 4096 : body.length > 65536)
+          return json(res, 413, { error: "内容过大" });
       }
       let input = {};
       if (body) {
@@ -136,6 +147,10 @@ const server = http.createServer(async (req, res) => {
         } catch {
           return json(res, 400, { error: "JSON 格式错误" });
         }
+      }
+      if (registerFeedback) {
+        const result = await feedback.record(input);
+        return json(res, result.status, result.body);
       }
       if (registerCredit) {
         if (!(await identity.confirmSubmission(input?.contributor)))

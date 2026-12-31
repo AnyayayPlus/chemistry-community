@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { timingSafeEqual, createHash } from "node:crypto";
 import { checkedOrigin, readSetting } from "./authority-access.mjs";
 import { validIngressProof } from "./ingress-proof.mjs";
+import { FEEDBACK_CREDIT_PATH } from "./feedback-credits.mjs";
 
 const digest = (value) => createHash("sha256").update(value).digest();
 const normalize = (address) => address?.replace(/^::ffff:(?=\d+\.)/, "");
@@ -34,6 +35,45 @@ export function ingress(env, providers, hasPassword) {
         )))
   )
     throw new Error("Separate editor service host required");
+  const feedbackToken = readSetting(env, "FEEDBACK_CREDITS_TOKEN");
+  const feedbackHost = env.COMMUNITY_FEEDBACK_HOST;
+  // Keep the machine-only capability separate from every browser/admin origin
+  // and from the (unrelated) editor service. It is disabled by default.
+  if (feedbackToken || feedbackHost) {
+    const validHost =
+      typeof feedbackHost === "string" &&
+      /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/.test(feedbackHost);
+    const host = validHost ? new URL("https://" + feedbackHost).hostname : null;
+    const existingHosts = [
+      readerOrigin,
+      adminOrigin,
+      recoveryOrigin,
+      providers.admin?.origin,
+      editorHost && "https://" + editorHost,
+    ]
+      .filter(Boolean)
+      .map((origin) => new URL(origin).hostname);
+    if (
+      !validHost ||
+      !feedbackToken ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(feedbackToken) ||
+      existingHosts.includes(host) ||
+      (production && (host === "localhost" || isIP(host))) ||
+      [
+        env.EDITOR_CONTRIBUTIONS_TOKEN,
+        gateway,
+        readSetting(env, "ADMIN_PASSWORD"),
+        readSetting(env, "ADMIN_OIDC_CLIENT_SECRET"),
+        readSetting(env, "ADMIN_OIDC_ACCESS_SECRET"),
+        readSetting(env, "COMMUNITY_OIDC_CLIENT_SECRET"),
+        readSetting(env, "COMMUNITY_OIDC_ACCESS_SECRET"),
+        readSetting(env, "FEEDBACK_GITHUB_READ_TOKEN"),
+      ]
+        .filter(Boolean)
+        .includes(feedbackToken)
+    )
+      throw new Error("Separate feedback credit service host and credentials required");
+  }
   const peers = new Set(
     (env.ADMIN_TRUSTED_PEERS || (production ? "" : "127.0.0.1,::1"))
       .split(",")
@@ -82,6 +122,17 @@ export function ingress(env, providers, hasPassword) {
   }
 
   function allowed(req, path) {
+    if (path === FEEDBACK_CREDIT_PATH)
+      return (
+        Boolean(feedbackToken && feedbackHost) &&
+        req.method === "POST" &&
+        req.headers.host === feedbackHost &&
+        !req.headers.origin &&
+        !req.headers.cookie
+      );
+    // This host is never an accidental path to the administrative or editor
+    // APIs (including in development with a permissive local editor ingress).
+    if (feedbackHost && req.headers.host === feedbackHost) return false;
     if (path === "/api/public" || path === "/api/public/editor-contributors")
       return ["GET", "HEAD"].includes(req.method);
     if (path === "/api/internal/editor-identity" || path === "/api/internal/editor-contributions")
