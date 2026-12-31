@@ -1,0 +1,140 @@
+# Generated deployment manifest. Source commit: a666e165ec125ae8ec298df50072d9d589f96fc1
+# Rendered by scripts/render-dokploy-compose.mjs after both images are published.
+# Do not deploy this template or put server-specific settings/secrets here.
+services:
+  community:
+    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:40a3c3078d2901bb107a2dde76bd3ef2b7f5a27a167404e9f03dd0af1f7aa473"
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: '3000'
+      DATABASE_PATH: /data/community.sqlite
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      COMMUNITY_OIDC_MODE: authority
+      COMMUNITY_OIDC_ISSUER: ${SEER_ISSUER:?Set SEER_ISSUER}
+      COMMUNITY_OIDC_CLIENT_ID: ${COMMUNITY_READER_CLIENT_ID:?Set COMMUNITY_READER_CLIENT_ID}
+      COMMUNITY_OIDC_CLIENT_SECRET_FILE: /run/secrets/chemistry-reader/client-secret
+      COMMUNITY_OIDC_ACCESS_URL: ${SEER_ACCESS_URL:?Set SEER_ACCESS_URL}
+      COMMUNITY_OIDC_ACCESS_SECRET_FILE: /run/secrets/chemistry-reader/access-key
+      COMMUNITY_OIDC_ACCESS_CERT_FILE: /run/secrets/chemistry-reader/service-client.crt
+      COMMUNITY_OIDC_ACCESS_KEY_FILE: /run/secrets/chemistry-reader/service-client.key
+      COMMUNITY_OIDC_ACCESS_CA_FILE: /run/secrets/chemistry-reader/service-ca.crt
+      COMMUNITY_OIDC_VERSION: '1'
+      ADMIN_OIDC_MODE: authority
+      ADMIN_OIDC_ISSUER: ${SEER_ISSUER:?Set SEER_ISSUER}
+      ADMIN_OIDC_CLIENT_ID: ${COMMUNITY_ADMIN_CLIENT_ID:?Set COMMUNITY_ADMIN_CLIENT_ID}
+      ADMIN_OIDC_CLIENT_SECRET_FILE: /run/secrets/chemistry-admin/client-secret
+      ADMIN_OIDC_ACCESS_URL: ${SEER_ACCESS_URL:?Set SEER_ACCESS_URL}
+      ADMIN_OIDC_ACCESS_SECRET_FILE: /run/secrets/chemistry-admin/access-key
+      ADMIN_OIDC_ACCESS_CERT_FILE: /run/secrets/chemistry-admin/service-client.crt
+      ADMIN_OIDC_ACCESS_KEY_FILE: /run/secrets/chemistry-admin/service-client.key
+      ADMIN_OIDC_ACCESS_CA_FILE: /run/secrets/chemistry-admin/service-ca.crt
+      ADMIN_OIDC_VERSION: '1'
+      # Do not silently ignore legacy administrator restrictions. Unset
+      # passthrough values leave the existing runtime env file authoritative.
+      ADMIN_OIDC_ENROLL_ONLY:
+      ADMIN_OIDC_SUB:
+      ADMIN_OIDC_SUB_FILE:
+      SEER_SERVICE_ORIGIN: ${SEER_SERVICE_ORIGIN:?Set SEER_SERVICE_ORIGIN}
+      ADMIN_INGRESS_SECRET_FILE: /run/secrets/ingress
+      ADMIN_TRUSTED_PEERS: 127.0.0.1
+      COMMUNITY_ADMIN_ORIGIN: ${COMMUNITY_ADMIN_ORIGIN:?Set COMMUNITY_ADMIN_ORIGIN}
+      COMMUNITY_RECOVERY_ORIGIN: ${COMMUNITY_RECOVERY_ORIGIN:?Set COMMUNITY_RECOVERY_ORIGIN}
+      COMMUNITY_EDITOR_HOST: ${COMMUNITY_EDITOR_HOST:-}
+      COMMUNITY_FEEDBACK_HOST: ${COMMUNITY_FEEDBACK_HOST:-}
+      FEEDBACK_CREDITS_TOKEN: ${FEEDBACK_CREDITS_TOKEN:-}
+      FEEDBACK_GITHUB_READ_TOKEN: ${FEEDBACK_GITHUB_READ_TOKEN:-}
+      FEEDBACK_WALINE_BOT_USER_ID: ${FEEDBACK_WALINE_BOT_USER_ID:-65}
+    volumes:
+      - type: bind
+        source: ${COMMUNITY_DATA_DIR:?Set existing COMMUNITY_DATA_DIR}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../files/account-runtime.env
+        target: /run/secrets/community-runtime.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${COMMUNITY_PROXY_SECRET_DIR:?Set existing COMMUNITY_PROXY_SECRET_DIR}/ingress
+        target: /run/secrets/ingress
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${COMMUNITY_READER_SECRET_DIR:?Set existing COMMUNITY_READER_SECRET_DIR}
+        target: /run/secrets/chemistry-reader
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${COMMUNITY_ADMIN_SECRET_DIR:?Set existing COMMUNITY_ADMIN_SECRET_DIR}
+        target: /run/secrets/chemistry-admin
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - dokploy-network
+      - authority
+    logging:
+      driver: none
+    command:
+      - node
+      - --env-file=/run/secrets/community-runtime.env
+      - server/index.mjs
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
+    pids_limit: 160
+    user: '1000:1000'
+    mem_limit: 320m
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const r=require('node:http').get('http://127.0.0.1:3000/api/public',v=>{v.resume();v.on('end',()=>process.exit(v.statusCode===200?0:1))});
+          r.on('error',()=>process.exit(1)); r.setTimeout(3000,()=>r.destroy())
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  private-gateway:
+    image: "hkccr.ccs.tencentyun.com/seeridia-static/chemistry-community@sha256:5b481924cf5f364ae6c8c6527aa6ff869a75a7e86b81634356f114059be8a191"
+    pull_policy: always
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: none
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
+    pids_limit: 160
+    user: '1000:1000'
+    mem_limit: 140m
+    network_mode: service:community
+    volumes:
+      - type: bind
+        source: ${COMMUNITY_PROXY_SECRET_DIR:?Set existing COMMUNITY_PROXY_SECRET_DIR}
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      COMMUNITY_ADMIN_ORIGIN: ${COMMUNITY_ADMIN_ORIGIN:?Set COMMUNITY_ADMIN_ORIGIN}
+      COMMUNITY_RECOVERY_ORIGIN: ${COMMUNITY_RECOVERY_ORIGIN:?Set COMMUNITY_RECOVERY_ORIGIN}
+    labels:
+      - traefik.enable=false
+networks:
+  dokploy-network:
+    external: true
+  authority:
+    external: true
+    name: ${AUTHORITY_NETWORK:?Set existing AUTHORITY_NETWORK}
