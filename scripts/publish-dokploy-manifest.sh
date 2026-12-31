@@ -37,6 +37,6 @@ fi
 # separately gated by DEPLOY_ENABLED, with the generated branch as its ref.
 commit=$(git -c user.name='github-actions[bot]' \
   -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-  commit-tree "$tree" "${parent[@]}" -m "Deploy $source_sha [skip ci]")
+  commit-tree "$tree" ${parent[@]+"${parent[@]}"} -m "Deploy $source_sha [skip ci]")
 git push origin "$commit:$ref"
 printf '%s\n' "$commit"

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const template = new URL("../deploy/dokploy.compose.template.yaml", import.meta.url);
 
-export function renderDokployCompose({ image, sha, digest, proxyDigest }) {
+export function renderDokployCompose({ image, sha, digest, proxyDigest, tcrProduction = false }) {
   if (
     !/^[a-z0-9.-]+\/[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/.test(image ?? "") ||
     !/^[0-9a-f]{40}$/.test(sha ?? "") ||
@@ -16,14 +16,15 @@ export function renderDokployCompose({ image, sha, digest, proxyDigest }) {
     if (text.split(marker).length !== 2) throw new Error("Invalid Compose template");
   }
   return (
-    "# Generated deployment manifest. Source commit: " + sha + "\n" +
+    (tcrProduction ? "# GitHub-managed template; Dokploy pulls only paired TCR production tags.\n" : "# Generated deployment manifest. Source commit: " + sha + "\n") +
     text
-      .replace("@COMMUNITY_IMAGE@", image + "@" + digest)
-      .replace("@PRIVATE_PROXY_IMAGE@", image + "@" + proxyDigest)
+      .replace("@COMMUNITY_IMAGE@", image + (tcrProduction ? ":production" : "@" + digest))
+      .replace("@PRIVATE_PROXY_IMAGE@", image + (tcrProduction ? ":proxy-production" : "@" + proxyDigest))
   );
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [image, sha, digest, proxyDigest] = process.argv.slice(2);
-  process.stdout.write(renderDokployCompose({ image, sha, digest, proxyDigest }));
+  const [image, sha, digest, proxyDigest, mode] = process.argv.slice(2);
+  if (mode !== undefined && mode !== "tcr-production") throw new Error("Unsupported render mode");
+  process.stdout.write(renderDokployCompose({ image, sha, digest, proxyDigest, tcrProduction: mode === "tcr-production" }));
 }

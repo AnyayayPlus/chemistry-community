@@ -1,10 +1,29 @@
-# Dokploy：从 Raw Compose 迁移到 GitHub
+# Dokploy：版本化 Compose 与 TCR 镜像发布
 
 此方案保留原来的 Community Admin Compose 服务（包含 `community` 和
 `private-gateway`）。不改用两个独立的 Application：私网代理依赖
 `network_mode: service:community` 的本地回环鉴权。服务 ID、Compose 项目名、
 现有域名及路由、SQLite 数据目录、SEER 密钥文件和外部网络都应保留。不要新建一个
 空数据库，也不要使用 Fresh Volumes。
+
+## TCR 镜像方式（推荐）
+
+上海生产节点无需 GitHub 连通性，不配置 GitHub Deploy Key。GitHub Actions 负责构建、
+版本化清单和镜像晋级；Dokploy 只拉取腾讯云 TCR 并重建原双容器。
+
+1. 保持 `DEPLOY_ENABLED=false`，确认现有数据库一致性备份、配对回退镜像、网络与挂载。
+2. 设 `DOKPLOY_TCR_COMPOSE=true`、`DOKPLOY_MANAGED_COMPOSE=false`。主分支发布会保留
+   `deploy/dokploy` 的 digest 清单（仅审计，不是 Dokploy Git 来源），并校验、晋级
+   两个 TCR 标签 `production`、`proxy-production`。即使部署关闭也可准备标签。
+3. 用 `node scripts/render-dokploy-compose.mjs <image> <sha> <digest> <proxyDigest> tcr-production`
+   一次性生成原服务的 Raw Compose 配置，保留所有实例变量、卷、挂载、路由与认证，
+   将 Source 改为 Raw，禁止 Git 源拉取。后续只需要更新 TCR 镜像，不手写编排。
+4. 对照不可变 digest 清单核对两个 production 标签后部署一次，按本页完成验收。
+   启用 `DEPLOY_ENABLED=true` 后，工作流只在两张镜像晋级并读回正确后调用已有 Webhook。
+   标签并非原子事务，中途失败不要手动部署；先核对两张标签，恢复上一个已验证配对，
+   或完成本次配对后再部署。不要绕过迁移冻结，不重复触发 Webhook。
+
+以下 Git Provider 方式**仅适用于可直接访问 GitHub 的实例**，不是上海生产的方案。
 
 ## 1. 工作原理
 

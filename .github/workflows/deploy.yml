@@ -88,7 +88,7 @@ jobs:
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:sha-${{ github.sha }}
       - name: Request Dokploy deployment
-        if: ${{ vars.DEPLOY_ENABLED == 'true' && vars.DOKPLOY_MANAGED_COMPOSE != 'true' }}
+        if: ${{ vars.DEPLOY_ENABLED == 'true' && vars.DOKPLOY_MANAGED_COMPOSE != 'true' && vars.DOKPLOY_TCR_COMPOSE != 'true' }}
         env:
           DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
         run: |
@@ -113,11 +113,13 @@ jobs:
 
   sync-dokploy-compose:
     needs: publish
-    if: ${{ vars.DOKPLOY_MANAGED_COMPOSE == 'true' && github.ref == 'refs/heads/main' }}
+    if: ${{ (vars.DOKPLOY_MANAGED_COMPOSE == 'true' || vars.DOKPLOY_TCR_COMPOSE == 'true') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      manifest_commit: ${{ steps.manifest.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -143,7 +145,7 @@ jobs:
             echo "Manifest: deploy/dokploy @ $commit (source $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Request deployment of the published manifest
-        if: ${{ steps.manifest.outputs.commit != '' && vars.DEPLOY_ENABLED == 'true' }}
+        if: ${{ steps.manifest.outputs.commit != '' && vars.DEPLOY_ENABLED == 'true' && vars.DOKPLOY_TCR_COMPOSE != 'true' }}
         env:
           DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
           MANIFEST_COMMIT: ${{ steps.manifest.outputs.commit }}
@@ -159,3 +161,46 @@ jobs:
           test "$status" = '200'
           jq -e '.message == "Compose deployed successfully"' "$RUNNER_TEMP/deploy-response.json" > /dev/null
           echo "Dokploy accepted the request; verify container health after deployment." >> "$GITHUB_STEP_SUMMARY"
+
+  promote-tcr-compose:
+    needs: [publish, sync-dokploy-compose]
+    if: ${{ vars.DOKPLOY_TCR_COMPOSE == 'true' && github.ref == 'refs/heads/main' && needs.sync-dokploy-compose.outputs.manifest_commit != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      PROXY_DIGEST: ${{ needs.publish.outputs.proxy_digest }}
+      REGISTRY: ${{ vars.TCR_REGISTRY || 'hkccr.ccs.tencentyun.com' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+      - name: Install registry client
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+      - name: Promote both immutable TCR images and verify digests
+        run: bash scripts/promote-tcr-compose.sh
+      - name: Request one Dokploy deployment
+        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        env:
+          DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$DOKPLOY_WEBHOOK_URL"
+          jq -n --arg sha "$GITHUB_SHA" '{head_commit: {id: $sha, message: "Deploy " + $sha}}' > "$RUNNER_TEMP/deploy-request.json"
+          status=$(curl --request POST --fail --silent --show-error --connect-timeout 10 --max-time 45 \
+            -H 'Content-Type: application/json' -H 'x-github-event: push' \
+            --data-binary @"$RUNNER_TEMP/deploy-request.json" \
+            --output "$RUNNER_TEMP/deploy-response.json" --write-out '%{http_code}' "$DOKPLOY_WEBHOOK_URL")
+          test "$status" = '200'
+          jq -e '.message == "Compose deployed successfully"' "$RUNNER_TEMP/deploy-response.json" > /dev/null
+          echo "Deployment accepted; verify both digests and production health." >> "$GITHUB_STEP_SUMMARY"
