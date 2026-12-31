@@ -115,3 +115,11 @@ Content-Type: application/json
 服务端只从固定的 Chemistry Note Waline 公开 API 核对原评论与公开昵称，从固定的 GitHub 仓库核对 PR、目标分支、评论时间早于合并、来源标记及实际文件差异；不依赖调用方传入姓名、不读取 Waline 管理数据。需要维护者自己确认线上发布，服务端的 merged 核对并不证明 CDN 已部署。SQLite 在事务内按评论 ID、登录用户 ID 和规范化昵称去重；已有可见或隐藏条目不作任何修改。多个匿名未登录但主动留昵称的反馈按公开昵称去重，不推断真实身份。公开数据保持 `{feedbackers:[{name}]}`，不公开来源 ID、邮箱或其他身份信息。
 
 结果：`201 registered` 新增；`200 already_recorded` 已收录或已登记（不会重新显示管理员隐藏/删除的记录）；`403` 未授权；`409 unverified_fix/conflicting_credit` 未能关联有效修复或已有记录冲突；`422` 无效请求或不符合署名条件；`429/503` 稍后重试。幂等重试使用完全相同的请求，不能因为缓存暂未更新而重复新增。现有 `/api/public` CDN 缓存策略保持不变（边缘缓存最长一天），登记后可等待重新验证或由部署方对该确切公共 URL 有权限地清理缓存。
+
+### GitHub 管理生产 Compose（可选）
+
+若已经通过 Dokploy 的 Raw Compose 运行社区服务与同网络命名空间的私网代理，
+请按 [迁移及回退说明](docs/dokploy-migration.md) 复用原服务、实例变量、数据与密钥，
+改由 GitHub Provider 读取 `deploy/dokploy` 分支中生成的 `compose.yaml`。
+新流程默认关闭；只有设置 `DOKPLOY_MANAGED_COMPOSE=true` 才生成部署清单，
+两张镜像由同一源码提交配对并固定 digest。生产切换仍需独立验证和批准。
